@@ -427,35 +427,226 @@ full_moon_purge_state: dict = {
     "started_for": None,          # window_id we auto/manual-started
 }
 
-# Thanksgiving package — isolated toggle (/ty). No cross-talk with other events.
-THANKS_PHRASE = "i'm thankful for"
-THANKS_MIN_CHARS = 50  # characters after the phrase (spaces count)
-thanksgiving_state: dict = {
+# ---------------------------------------------------------------------------
+# DECEMBER / WINTER PACKAGE (isolated — toggle off + delete this block later)
+# Naughty vs Nice · snowball fight · winter egg pool · /santa · /snowstorm
+# ---------------------------------------------------------------------------
+WINTER_SNOWBALL_EGG_CHANCE = 0.03  # 3% winter egg; else 5 fresh
+WINTER_SNOWBALL_FAIL_EGGS = 5
+WINTER_DUPE_CONVERT_EGGS = 5
+WINTER_MIN_SNOWBALLS_FOR_PAYOUT = 15
+WINTER_COMMON_WEIGHT = 99.0
+WINTER_RARE_WEIGHT = 1.0
+WINTER_COLOR_NICE = 0x2ECC71
+WINTER_COLOR_NAUGHTY = 0xE74C3C
+WINTER_COLOR_ICE = 0xA5F2F3
+
+winter_state: dict = {
     "enabled": False,
-    "channel_id": None,
-    "duck_id": None,
-    # user_id str -> message_id int (one submission per member)
-    "submissions": {},
+    "finished": False,
+    "nice_role_id": None,
+    "naughty_role_id": None,
+    "nice_duck_id": None,        # join reward per team; no_gift while event on
+    "naughty_duck_id": None,
+    "santa_duck_id": None,       # legacy alias cleared on save paths
+    "score_nice": 0,
+    "score_naughty": 0,
+    "pot_nice": 0,               # +1 per nice throw
+    "pot_naughty": 0,
+    "egg_pot": 0,                # legacy
+    # uid -> {team, snowballs, gifts, snowballed_drops}
+    "players": {},
 }
 
 
-def _normalize_thanks_text(text: str) -> str:
-    """Normalize fancy apostrophes so “I’m” matches i'm."""
-    if not text:
-        return ""
-    for a in ("\u2019", "\u2018", "\u02bc", "\u0060", "´"):
-        text = text.replace(a, "'")
-    return text.strip()
+def is_winter_event() -> bool:
+    return bool(winter_state.get("enabled")) and not bool(winter_state.get("finished"))
 
 
-def _thanks_body_after_phrase(content: str) -> str | None:
-    """Return text after “I'm thankful for” if the message starts with it, else None."""
-    normalized = _normalize_thanks_text(content or "")
-    low = normalized.casefold()
-    if not low.startswith(THANKS_PHRASE):
+def winter_player(uid: str) -> dict | None:
+    return (winter_state.get("players") or {}).get(str(uid))
+
+
+def winter_team_of(uid: str) -> str | None:
+    p = winter_player(uid)
+    if not p:
         return None
-    # Slice using the same length as the phrase on the normalized string
-    return normalized[len(THANKS_PHRASE) :].strip()
+    t = p.get("team")
+    return t if t in ("nice", "naughty") else None
+
+
+def winter_join_duck_ids() -> list[str]:
+    ids = []
+    for key in ("nice_duck_id", "naughty_duck_id", "santa_duck_id"):
+        did = winter_state.get(key)
+        if did and did not in ids:
+            ids.append(did)
+    return ids
+
+
+def winter_is_no_gift_duck(duck_id: str) -> bool:
+    """Team join ducks cannot be gifted while winter marks them no_gift."""
+    if not duck_id:
+        return False
+    if duck_id in winter_join_duck_ids():
+        return True
+    duck = duck_index.get(duck_id) or {}
+    return bool(duck.get("no_gift"))
+
+
+def winter_clear_join_no_gift() -> None:
+    """When event is disabled/finished, lift no_gift on join ducks."""
+    for did in winter_join_duck_ids():
+        duck = duck_index.get(did)
+        if duck is not None:
+            duck["no_gift"] = False
+
+
+def winter_reset_battle_stats() -> None:
+    winter_state["score_nice"] = 0
+    winter_state["score_naughty"] = 0
+    winter_state["pot_nice"] = 0
+    winter_state["pot_naughty"] = 0
+    winter_state["egg_pot"] = 0
+    winter_state["players"] = {}
+
+
+def winter_count_teams() -> tuple[int, int]:
+    nice = naughty = 0
+    for p in (winter_state.get("players") or {}).values():
+        if p.get("team") == "nice":
+            nice += 1
+        elif p.get("team") == "naughty":
+            naughty += 1
+    return nice, naughty
+
+
+def winter_pick_balanced_team() -> str:
+    """Random with soft balance — never let one side run away by more than keeping equal-ish."""
+    nice, naughty = winter_count_teams()
+    if nice < naughty:
+        return "nice"
+    if naughty < nice:
+        return "naughty"
+    return random.choice(["nice", "naughty"])
+
+
+def winter_ensure_player(uid: str, team: str) -> dict:
+    players = winter_state.setdefault("players", {})
+    uid = str(uid)
+    if uid not in players:
+        players[uid] = {
+            "team": team,
+            "snowballs": 0,
+            "gifts": 0,
+            "elves": 0,
+            "elves_max": 5,
+            "snowballed_drops": [],  # message ids already hit
+        }
+    else:
+        players[uid]["team"] = team
+    return players[uid]
+
+
+def get_winter_ducks() -> list[str]:
+    return [d for d, duck in duck_index.items() if duck.get("is_winter")]
+
+
+def winter_tier_for_duck(duck_id: str) -> str:
+    """common (99%) = legendary and below; rare (1%) = secret+."""
+    duck = duck_index.get(duck_id) or {}
+    rar = duck.get("rarity") or "common"
+    if rar in ("secret", "quackpot") or duck.get("is_error"):
+        return "rare"
+    return "common"
+
+
+def roll_winter_duck_id() -> str | None:
+    ids = get_winter_ducks()
+    if not ids:
+        return None
+    common = [d for d in ids if winter_tier_for_duck(d) == "common"]
+    rare = [d for d in ids if winter_tier_for_duck(d) == "rare"]
+    # If one tier empty, fall back to the other
+    if common and rare:
+        tier = random.choices(
+            ["common", "rare"],
+            weights=[WINTER_COMMON_WEIGHT, WINTER_RARE_WEIGHT],
+            k=1,
+        )[0]
+        pool = common if tier == "common" else rare
+    else:
+        pool = common or rare
+    return random.choice(pool) if pool else None
+
+
+def winter_try_grant_egg(uid: str) -> dict | None:
+    """Grant a winter-pool duck. Dupes convert to fresh eggs. Returns result or None."""
+    duck_id = roll_winter_duck_id()
+    if not duck_id or duck_id not in duck_index:
+        return None
+    rec = get_user_record(uid)
+    col = rec.setdefault("collection", [])
+    is_dup = duck_id in col
+    if not is_dup:
+        col.append(duck_id)
+    else:
+        add_eggs(uid, WINTER_DUPE_CONVERT_EGGS, kind="fresh")
+    duck = duck_index[duck_id]
+    p = winter_player(uid)
+    if p is not None:
+        p["gifts"] = int(p.get("gifts") or 0) + 1
+    return {
+        "duck_id": duck_id,
+        "title": duck.get("title"),
+        "emoji": duck.get("emoji"),
+        "duplicate": is_dup,
+        "dupe_eggs": WINTER_DUPE_CONVERT_EGGS if is_dup else 0,
+    }
+
+
+def winter_pad3(n: int) -> str:
+    return f"{int(n):03d}"
+
+
+def winter_elf_progress(uid: str) -> tuple[int, int]:
+    """Owned winter-pool ducks / total winter pool size (elves)."""
+    pool = get_winter_ducks()
+    total = len(pool)
+    if total <= 0:
+        return 0, 0
+    owned = set(get_user_record(str(uid)).get("collection") or [])
+    have = sum(1 for d in pool if d in owned)
+    return have, total
+
+
+def build_snowstorm_embed(uid: str, display_name: str) -> discord.Embed:
+    p = winter_player(uid)
+    team = (p or {}).get("team")
+    if team == "nice":
+        team_line = "# 🟢 Team: Nice"
+        color = WINTER_COLOR_NICE
+    else:
+        team_line = "# 🔴 Team: Naughty"
+        color = WINTER_COLOR_NAUGHTY
+    snowballs = int((p or {}).get("snowballs") or 0)
+    gifts = int((p or {}).get("gifts") or 0)
+    elves, elves_max = winter_elf_progress(uid)
+    sn = int(winter_state.get("score_nice") or 0)
+    sa = int(winter_state.get("score_naughty") or 0)
+    lines = [
+        team_line,
+        f"-# ⚪️ Snowballs thrown: **{snowballs}**",
+        f"-# 🎁 Gifts found: **{gifts}**",
+        f"-# 🧝 Elves: **{elves}/{elves_max}**",
+        "",
+        "## Score",
+        f"# 🟢 {winter_pad3(sn)} | {winter_pad3(sa)} 🔴",
+    ]
+    emb = discord.Embed(description="\n".join(lines), color=color)
+    emb.set_footer(text=f"Winter snowstorm · {display_name}")
+    return emb
+
 
 # ---------------------------------------------------------------------------
 # Pond Status Perks (hourly presence) — duck-side, not Fortnite wins
@@ -2217,7 +2408,7 @@ _bot = None
 
 
 async def load_duck_state():
-    global duck_index, duck_users, duck_config, duck_stats, pending_invite_karma, redeem_codes, nest_state, environment_state, pending_gifts, air_drop_state, duck_series, series_order, yearbook_state, full_moon_purge_state, thanksgiving_state, pond_status_state
+    global duck_index, duck_users, duck_config, duck_stats, pending_invite_karma, redeem_codes, nest_state, environment_state, pending_gifts, air_drop_state, duck_series, series_order, yearbook_state, full_moon_purge_state, winter_state, pond_status_state
     if _pool is None:
         return
     try:
@@ -2227,7 +2418,7 @@ async def load_duck_state():
                 "('duck_index','duck_users','duck_config','duck_stats','duck_pending_invites',"
                 "'duck_redeem_codes','duck_nest_state','duck_environment','duck_pending_gifts',"
                 "'duck_air_drop_state','duck_series','duck_series_order','duck_yearbook',"
-                "'duck_full_moon_purge','duck_thanksgiving','duck_pond_status')"
+                "'duck_full_moon_purge','duck_winter','duck_pond_status')"
             )
             data = {row["key"]: json.loads(row["value"]) for row in rows}
             duck_index = data.get("duck_index", {})
@@ -2248,15 +2439,12 @@ async def load_duck_state():
             fmp = data.get("duck_full_moon_purge")
             if isinstance(fmp, dict):
                 full_moon_purge_state.update(fmp)
-            tg = data.get("duck_thanksgiving")
-            if isinstance(tg, dict):
-                thanksgiving_state.update(tg)
-                # Keys must always be str discord ids
-                raw = thanksgiving_state.get("submissions") or {}
-                if isinstance(raw, dict):
-                    thanksgiving_state["submissions"] = {
-                        str(k): int(v) for k, v in raw.items() if v is not None
-                    }
+            wn = data.get("duck_winter")
+            if isinstance(wn, dict):
+                winter_state.update(wn)
+                pl = winter_state.get("players") or {}
+                if isinstance(pl, dict):
+                    winter_state["players"] = {str(k): v for k, v in pl.items()}
             ps = data.get("duck_pond_status")
             if isinstance(ps, dict):
                 pond_status_state.update(ps)
@@ -2322,7 +2510,7 @@ async def save_duck_state() -> bool:
                     ("duck_series_order", json.dumps(series_order)),
                     ("duck_yearbook", json.dumps(yearbook_state)),
                     ("duck_full_moon_purge", json.dumps(full_moon_purge_state)),
-                    ("duck_thanksgiving", json.dumps(thanksgiving_state)),
+                    ("duck_winter", json.dumps(winter_state)),
                     ("duck_pond_status", json.dumps(pond_status_state)),
                 ],
             )
@@ -3320,6 +3508,29 @@ class EggDropView(discord.ui.View):
             steal_btn.callback = self.steal
             self.add_item(steal_btn)
 
+        # Winter: snowball for others; restyle hatch grey after items exist
+        if is_winter_event() and winter_team_of(str(owner_id)):
+            owner_team = winter_team_of(str(owner_id))
+            # Button color = opposing team
+            if owner_team == "nice":
+                sb_style = discord.ButtonStyle.danger  # red / naughty
+            else:
+                sb_style = discord.ButtonStyle.success  # green / nice
+            snow_btn = discord.ui.Button(
+                label="Snowball",
+                style=sb_style,
+                emoji="⚪️",
+                custom_id=f"egg_snow:{owner_id}:{id(self)}",
+            )
+            snow_btn.callback = self.snowball
+            self.add_item(snow_btn)
+
+        # During winter, mute Hatch to secondary grey; snowball carries the color
+        if is_winter_event():
+            for item in self.children:
+                if isinstance(item, discord.ui.Button) and item.label == "Hatch":
+                    item.style = discord.ButtonStyle.secondary
+
     def effective_kind(self) -> str:
         if self.infected or self.egg_kind == "rotten":
             return "rotten"
@@ -3335,6 +3546,8 @@ class EggDropView(discord.ui.View):
             line += "\n-# 🚨 Purge — others can try **🥷 Steal** (50/50)"
         if is_pond_perk("rage", str(self.owner_id)):
             line += "\n-# 🤬 **Rage** — anyone but the finder can Hatch / Inventory these"
+        if is_winter_event() and winter_team_of(str(self.owner_id)):
+            line += "\n-# ⚪️ **Snowball** — other members can throw for their team"
         return line
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
@@ -3482,6 +3695,100 @@ class EggDropView(discord.ui.View):
                 f"🎒 {interaction.user.mention} stored {self.egg_count} {egg_word}! "
                 f"{bag}: **{rec['inventory']}**"
             ),
+        )
+
+    async def snowball(self, interaction: discord.Interaction):
+        """Winter event — opponents throw for team points (+ rewards)."""
+        if not is_winter_event():
+            return await interaction.response.send_message(
+                "The snowstorm isn't active.", ephemeral=True
+            )
+        # Active window only (same window as claim)
+        if self.claimed or (time.time() - float(self.created_at or 0)) > CLAIM_TIMEOUT_SECONDS:
+            return await interaction.response.send_message(
+                "This drop has expired — no more snowballs.", ephemeral=True
+            )
+        if interaction.user.id == self.owner_id:
+            return await interaction.response.send_message(
+                "You can't snowball your own drop!", ephemeral=True
+            )
+        thrower = str(interaction.user.id)
+        team = winter_team_of(thrower)
+        if not team:
+            return await interaction.response.send_message(
+                "Pick a side with **/santa** before throwing snowballs!",
+                ephemeral=True,
+            )
+        owner_team = winter_team_of(str(self.owner_id))
+        # Same team = not cool → 1 rotten egg once per drop
+        if owner_team and owner_team == team:
+            penalized = getattr(self, "_teammate_snow_penalty", None)
+            if penalized is None:
+                self._teammate_snow_penalty = set()
+                penalized = self._teammate_snow_penalty
+            if interaction.user.id in penalized:
+                return await interaction.response.send_message(
+                    "You already learned that lesson on this drop.", ephemeral=True
+                )
+            penalized.add(interaction.user.id)
+            add_eggs(thrower, 1, kind="rotten")
+            await save_duck_state()
+            return await interaction.response.send_message(
+                "Throwing a snowball at a team mate is not cool! "
+                "You deserve a rotten egg 🦠",
+                ephemeral=True,
+            )
+        p = winter_player(thrower)
+        mid = self.message.id if self.message else 0
+        hit = list(p.get("snowballed_drops") or [])
+        if mid and mid in hit:
+            return await interaction.response.send_message(
+                "You already snowballed this drop!", ephemeral=True
+            )
+
+        await interaction.response.defer(ephemeral=True)
+        if mid:
+            hit.append(mid)
+            p["snowballed_drops"] = hit[-80:]
+        p["snowballs"] = int(p.get("snowballs") or 0) + 1
+        if team == "nice":
+            winter_state["score_nice"] = int(winter_state.get("score_nice") or 0) + 1
+            winter_state["pot_nice"] = int(winter_state.get("pot_nice") or 0) + 1
+        else:
+            winter_state["score_naughty"] = int(winter_state.get("score_naughty") or 0) + 1
+            winter_state["pot_naughty"] = int(winter_state.get("pot_naughty") or 0) + 1
+
+        gift_line = ""
+        if random.random() < WINTER_SNOWBALL_EGG_CHANCE:
+            result = winter_try_grant_egg(thrower)
+            if result:
+                if result["duplicate"]:
+                    gift_line = (
+                        f"\n🎁 Winter gift! {result['emoji']} **{result['title']}** "
+                        f"— duplicate → **{result.get('dupe_eggs', WINTER_DUPE_CONVERT_EGGS)}** fresh eggs"
+                    )
+                else:
+                    gift_line = (
+                        f"\n🎁 Winter gift! {result['emoji']} **{result['title']}** "
+                        f"joined your collection!"
+                    )
+            else:
+                add_eggs(thrower, WINTER_SNOWBALL_FAIL_EGGS, kind="fresh")
+                gift_line = f"\n🪺 Winter pool empty — **{WINTER_SNOWBALL_FAIL_EGGS}** fresh eggs instead."
+        else:
+            add_eggs(thrower, WINTER_SNOWBALL_FAIL_EGGS, kind="fresh")
+            gift_line = f"\n🪺 **{WINTER_SNOWBALL_FAIL_EGGS}** fresh eggs from the snowball!"
+
+        await save_duck_state()
+        sn = int(winter_state.get("score_nice") or 0)
+        sa = int(winter_state.get("score_naughty") or 0)
+        team_emoji = "🟢" if team == "nice" else "🔴"
+        await interaction.followup.send(
+            f"{team_emoji} **+1** for **{team.title()}**! "
+            f"Score 🟢 {winter_pad3(sn)} | {winter_pad3(sa)} 🔴"
+            f"\n-# Your snowballs: **{p['snowballs']}**"
+            f"{gift_line}",
+            ephemeral=True,
         )
 
     async def steal(self, interaction: discord.Interaction):
@@ -4119,7 +4426,332 @@ class SeriesToggleModal(discord.ui.Modal, title="Manage Series"):
         await interaction.response.send_message("\n".join(lines), ephemeral=True)
 
 
+# --- Winter admin (from /error → Winter) ---
+
+class WinterAdminView(discord.ui.View):
+    """Configure December naughty/nice event. Isolated package."""
+
+    def __init__(self, guild: discord.Guild | None):
+        super().__init__(timeout=300)
+        self.guild = guild
+
+    def build_embed(self) -> discord.Embed:
+        st = winter_state
+        on = "ON" if st.get("enabled") and not st.get("finished") else (
+            "FINISHED" if st.get("finished") else "OFF"
+        )
+        nice_r = f"<@&{st['nice_role_id']}>" if st.get("nice_role_id") else "— not set —"
+        naughty_r = f"<@&{st['naughty_role_id']}>" if st.get("naughty_role_id") else "— not set —"
+
+        def _duck_label(did):
+            if did and did in duck_index:
+                d = duck_index[did]
+                return f"{d['emoji']} **{d['title']}**"
+            return "— not set —"
+
+        nice_duck_s = _duck_label(st.get("nice_duck_id") or st.get("santa_duck_id"))
+        naughty_duck_s = _duck_label(st.get("naughty_duck_id"))
+        wducks = get_winter_ducks()
+        common_n = sum(1 for d in wducks if winter_tier_for_duck(d) == "common")
+        rare_n = sum(1 for d in wducks if winter_tier_for_duck(d) == "rare")
+        nice_c, naughty_c = winter_count_teams()
+        pn = int(st.get("pot_nice") or 0)
+        pa = int(st.get("pot_naughty") or 0)
+        lines = [
+            "# ❄️ Winter Event",
+            f"**Status:** {on}",
+            f"**Teams:** 🟢 Nice **{nice_c}** · 🔴 Naughty **{naughty_c}**",
+            f"**Score:** 🟢 {winter_pad3(int(st.get('score_nice') or 0))} | {winter_pad3(int(st.get('score_naughty') or 0))} 🔴",
+            f"**Pots:** 🟢 **{pn}** · 🔴 **{pa}** (winners ×2 · ≥{WINTER_MIN_SNOWBALLS_FOR_PAYOUT} throws)",
+            f"**Nice role:** {nice_r}",
+            f"**Naughty role:** {naughty_r}",
+            f"**Nice join duck:** {nice_duck_s}",
+            f"**Naughty join duck:** {naughty_duck_s}",
+            f"**Winter pool:** {len(wducks)} ducks · 99% tier **{common_n}** · 1% tier **{rare_n}**",
+            "-# Pool: legendary & below → 99% · secret+ → 1%",
+        ]
+        return discord.Embed(description="\n".join(lines), color=WINTER_COLOR_ICE)
+
+    @discord.ui.button(label="Toggle event", style=discord.ButtonStyle.primary, emoji="❄️")
+    async def toggle_event(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if winter_state.get("finished"):
+            winter_state["finished"] = False
+            winter_state["enabled"] = True
+            for did in winter_join_duck_ids():
+                if did in duck_index:
+                    duck_index[did]["no_gift"] = True
+            msg = "❄️ **Winter ON** again (scores kept)."
+        elif winter_state.get("enabled"):
+            winter_state["enabled"] = False
+            winter_clear_join_no_gift()
+            msg = "❄️ **Winter OFF** (scores kept — use Finish Battle to pay out). Join-duck gift lock cleared."
+        else:
+            winter_state["enabled"] = True
+            winter_state["finished"] = False
+            for did in winter_join_duck_ids():
+                if did in duck_index:
+                    duck_index[did]["no_gift"] = True
+            msg = "❄️ **Winter ON** — /santa and snowballs are live."
+        await save_duck_state()
+        await interaction.response.send_message(msg, ephemeral=True)
+        try:
+            await interaction.followup.send(embed=self.build_embed(), view=self, ephemeral=True)
+        except Exception:
+            pass
+
+    @discord.ui.button(label="Set roles", style=discord.ButtonStyle.secondary, emoji="🎭")
+    async def set_roles(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if self.guild is None:
+            return await interaction.response.send_message("Guild only.", ephemeral=True)
+        await interaction.response.send_message(
+            "Pick **Nice** role, then **Naughty** role:",
+            view=WinterRolePickView(self),
+            ephemeral=True,
+        )
+
+    @discord.ui.button(label="Team ducks", style=discord.ButtonStyle.secondary, emoji="🎅")
+    async def set_santa_duck(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(WinterTeamDucksModal(self))
+
+    @discord.ui.button(label="Winter ducks", style=discord.ButtonStyle.secondary, emoji="🎁")
+    async def set_winter_ducks(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(WinterDucksModal(self, remove=False))
+
+    @discord.ui.button(label="Remove winter ducks", style=discord.ButtonStyle.secondary, emoji="🗑️")
+    async def remove_winter_ducks(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(WinterDucksModal(self, remove=True))
+
+    @discord.ui.button(label="Finish battle", style=discord.ButtonStyle.danger, emoji="🏁")
+    async def finish_battle(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if winter_state.get("finished"):
+            return await interaction.response.send_message(
+                "Battle already finished.", ephemeral=True
+            )
+        sn = int(winter_state.get("score_nice") or 0)
+        sa = int(winter_state.get("score_naughty") or 0)
+        await interaction.response.send_message(
+            f"Finish battle?\nScore 🟢 {winter_pad3(sn)} | {winter_pad3(sa)} 🔴\n"
+            f"Pots 🟢 {int(winter_state.get('pot_nice') or 0)} · 🔴 {int(winter_state.get('pot_naughty') or 0)}",
+            view=WinterFinishConfirmView(),
+            ephemeral=True,
+        )
+
+
+class WinterRolePickView(discord.ui.View):
+    def __init__(self, parent: WinterAdminView):
+        super().__init__(timeout=120)
+        self.parent = parent
+        self.stage = "nice"
+        sel = discord.ui.RoleSelect(placeholder="Nice role (green)", min_values=1, max_values=1)
+        sel.callback = self.on_select
+        self.add_item(sel)
+
+    async def on_select(self, interaction: discord.Interaction):
+        role_id = int(interaction.data["values"][0])
+        if self.stage == "nice":
+            winter_state["nice_role_id"] = role_id
+            self.stage = "naughty"
+            self.clear_items()
+            sel = discord.ui.RoleSelect(
+                placeholder="Naughty role (red)", min_values=1, max_values=1
+            )
+            sel.callback = self.on_select
+            self.add_item(sel)
+            await save_duck_state()
+            return await interaction.response.edit_message(
+                content=f"Nice role set to <@&{role_id}>. Now pick **Naughty**:",
+                view=self,
+            )
+        winter_state["naughty_role_id"] = role_id
+        await save_duck_state()
+        await interaction.response.edit_message(
+            content=f"Naughty role set to <@&{role_id}>.",
+            view=None,
+        )
+
+
+class WinterTeamDucksModal(discord.ui.Modal, title="Team join ducks"):
+    nice_in = discord.ui.TextInput(
+        label="Nice team duck title",
+        placeholder="Exact title from the index",
+        max_length=100,
+        required=False,
+    )
+    naughty_in = discord.ui.TextInput(
+        label="Naughty team duck title",
+        placeholder="Exact title from the index",
+        max_length=100,
+        required=False,
+    )
+
+    def __init__(self, parent: WinterAdminView):
+        super().__init__()
+        self.parent = parent
+
+    async def on_submit(self, interaction: discord.Interaction):
+        notes = []
+        for field, key in ((self.nice_in, "nice_duck_id"), (self.naughty_in, "naughty_duck_id")):
+            raw = str(field.value or "").strip()
+            if not raw:
+                continue
+            did = slugify(raw)
+            if did not in duck_index:
+                notes.append(f"❌ No duck matching **{raw}**")
+                continue
+            winter_state[key] = did
+            if is_winter_event():
+                duck_index[did]["no_gift"] = True
+            d = duck_index[did]
+            notes.append(f"✅ {key}: {d['emoji']} **{d['title']}**")
+        await save_duck_state()
+        await interaction.response.send_message(
+            "\n".join(notes) or "Nothing changed.",
+            ephemeral=True,
+        )
+
+
+class WinterFinishConfirmView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=120)
+
+    @discord.ui.button(label="Reward", style=discord.ButtonStyle.success, emoji="🎁")
+    async def do_reward(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer(ephemeral=True)
+        msg = await winter_finish_battle(reward=True, bot=interaction.client, guild=interaction.guild)
+        await interaction.followup.send(msg, ephemeral=True)
+        self.stop()
+
+    @discord.ui.button(label="No reward", style=discord.ButtonStyle.secondary, emoji="🚫")
+    async def do_no_reward(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer(ephemeral=True)
+        msg = await winter_finish_battle(reward=False, bot=interaction.client, guild=interaction.guild)
+        await interaction.followup.send(msg, ephemeral=True)
+        self.stop()
+
+
+async def winter_finish_battle(*, reward: bool, bot, guild) -> str:
+    """Pay optional pots, log scores, reset stats, clear no_gift."""
+    sn = int(winter_state.get("score_nice") or 0)
+    sa = int(winter_state.get("score_naughty") or 0)
+    pn = int(winter_state.get("pot_nice") or 0)
+    pa = int(winter_state.get("pot_naughty") or 0)
+    if sn > sa:
+        winning = "nice"
+    elif sa > sn:
+        winning = "naughty"
+    else:
+        winning = None
+
+    pay_lines = []
+    if reward:
+        for team, pot in (("nice", pn), ("naughty", pa)):
+            mult = 2 if winning and team == winning else 1
+            total = pot * mult
+            quals = [
+                uid
+                for uid, p in (winter_state.get("players") or {}).items()
+                if p.get("team") == team
+                and int(p.get("snowballs") or 0) >= WINTER_MIN_SNOWBALLS_FOR_PAYOUT
+            ]
+            if not quals:
+                pay_lines.append(
+                    f"**{team.title()}**: no qualifiers (≥{WINTER_MIN_SNOWBALLS_FOR_PAYOUT})"
+                )
+                continue
+            share = total // len(quals) if total > 0 else 0
+            for uid in quals:
+                if share > 0:
+                    add_eggs(uid, share, kind="fresh")
+            tag = " (×2 win)" if mult == 2 else ""
+            pay_lines.append(
+                f"**{team.title()}**{tag}: pot {pot} → **{share}** eggs × {len(quals)} players"
+            )
+    else:
+        pay_lines.append("No egg rewards distributed.")
+
+    log_id = yearbook_state.get("log_channel_id")
+    if log_id and bot is not None:
+        ch = bot.get_channel(int(log_id))
+        if ch is None:
+            try:
+                ch = await bot.fetch_channel(int(log_id))
+            except Exception:
+                ch = None
+        if ch is not None:
+            try:
+                await ch.send(
+                    f"❄️ **Winter battle closed**\n"
+                    f"Score 🟢 {winter_pad3(sn)} | {winter_pad3(sa)} 🔴\n"
+                    f"Pots 🟢 {pn} · 🔴 {pa}\n"
+                    f"Winner: **{winning.title() if winning else 'Tie'}**\n"
+                    f"Reward: **{'yes' if reward else 'no'}**\n"
+                    + "\n".join(pay_lines)
+                )
+            except Exception as e:
+                print(f"[winter] log failed: {e}")
+
+    winter_state["enabled"] = False
+    winter_state["finished"] = True
+    winter_clear_join_no_gift()
+    winter_reset_battle_stats()
+    await save_duck_state()
+
+    win_txt = winning.title() if winning else "Tie"
+    return (
+        f"🏁 Battle finished — **{win_txt}**\n"
+        f"Score was 🟢 {winter_pad3(sn)} | {winter_pad3(sa)} 🔴\n"
+        + "\n".join(pay_lines)
+        + "\n-# Stats reset · roles left in place · join-duck gift lock cleared"
+    )
+
+
+class WinterDucksModal(discord.ui.Modal):
+    def __init__(self, parent: WinterAdminView, *, remove: bool):
+        title = "Remove winter ducks" if remove else "Add winter pool ducks"
+        super().__init__(title=title)
+        self.parent = parent
+        self.remove = remove
+        self.titles = discord.ui.TextInput(
+            label="Duck title(s)",
+            style=discord.TextStyle.paragraph,
+            placeholder="One per line or comma-separated",
+            max_length=2000,
+        )
+        self.add_item(self.titles)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        raw = str(self.titles.value)
+        titles = [t.strip() for line in raw.split("\n") for t in line.split(",")]
+        titles = [t for t in titles if t]
+        added, removed, missing = [], [], []
+        for title in titles:
+            did = slugify(title)
+            duck = duck_index.get(did)
+            if not duck:
+                missing.append(title)
+                continue
+            if self.remove:
+                if duck.get("is_winter"):
+                    duck["is_winter"] = False
+                    removed.append(duck["title"])
+            else:
+                duck["is_winter"] = True
+                added.append(f"{duck['title']} ({winter_tier_for_duck(did)})")
+        await save_duck_state()
+        parts = []
+        if added:
+            parts.append("✅ Winter pool: " + ", ".join(added))
+        if removed:
+            parts.append("➖ Removed: " + ", ".join(removed))
+        if missing:
+            parts.append("⚠️ Not found: " + ", ".join(missing))
+        await interaction.response.send_message(
+            "\n".join(parts) or "Nothing changed.", ephemeral=True
+        )
+
+
 class ErrorToggleModal(discord.ui.Modal, title="Toggle ERROR:404 Status"):
+
     """Converts an existing duck to/from ERROR:404. Not creatable directly
     at /duckadd — this is the only place is_error ever gets set.
     """
@@ -4271,6 +4903,21 @@ class ErrorAdminView(discord.ui.View):
         )
         err_mode.callback = self.toggle_error_mode
         self.add_item(err_mode)
+
+        win_on = is_winter_event()
+        winter_btn = discord.ui.Button(
+            label="Winter ON" if win_on else "Winter",
+            style=discord.ButtonStyle.primary if win_on else discord.ButtonStyle.secondary,
+            emoji="❄️",
+        )
+        winter_btn.callback = self.open_winter
+        self.add_item(winter_btn)
+
+    async def open_winter(self, interaction: discord.Interaction):
+        view = WinterAdminView(interaction.guild)
+        await interaction.response.send_message(
+            embed=view.build_embed(), view=view, ephemeral=True
+        )
 
     async def _edit(self, interaction: discord.Interaction):
         try:
@@ -6619,8 +7266,6 @@ class DuckCog(commands.Cog):
         if state_changed:
             await save_duck_state()
 
-        # --- Thanksgiving submissions (isolated package) ---
-        await self._process_thanksgiving_message(message)
 
         # Shared anti-spam gate for passive drops + air-drop challenge progress
         qualifies = message_qualifies_for_egg_drop(message)
@@ -6944,6 +7589,86 @@ class DuckCog(commands.Cog):
             embed=view.build_embed(), view=view, ephemeral=True
         )
 
+    @app_commands.command(name="santa", description="Join Naughty or Nice for the winter snowball fight.")
+    async def santa_cmd(self, interaction: discord.Interaction):
+        if not is_winter_event():
+            return await interaction.response.send_message(
+                "❄️ The winter event isn't running right now.", ephemeral=True
+            )
+        if interaction.guild is None:
+            return await interaction.response.send_message("Guild only.", ephemeral=True)
+        uid = str(interaction.user.id)
+        existing = winter_team_of(uid)
+        if existing:
+            return await interaction.response.send_message(
+                f"You're already on **{existing.title()}**! Use `/snowstorm` for your stats.",
+                ephemeral=True,
+            )
+        team = winter_pick_balanced_team()
+        winter_ensure_player(uid, team)
+        # Roles
+        member = interaction.user
+        if isinstance(member, discord.Member):
+            nice_id = winter_state.get("nice_role_id")
+            naughty_id = winter_state.get("naughty_role_id")
+            try:
+                if team == "nice" and nice_id:
+                    role = interaction.guild.get_role(int(nice_id))
+                    if role:
+                        await member.add_roles(role, reason="Winter /santa")
+                if team == "naughty" and naughty_id:
+                    role = interaction.guild.get_role(int(naughty_id))
+                    if role:
+                        await member.add_roles(role, reason="Winter /santa")
+            except Exception as e:
+                print(f"[winter] role assign failed: {e}")
+        # Team join duck (no gift while event on) — not part of winter pool / elves
+        duck_line = ""
+        sid = winter_state.get("nice_duck_id" if team == "nice" else "naughty_duck_id")
+        if not sid:
+            sid = winter_state.get("santa_duck_id")  # legacy fallback
+        if sid and sid in duck_index:
+            rec = get_user_record(uid)
+            duck_index[sid]["no_gift"] = True
+            if sid not in rec.get("collection", []):
+                rec.setdefault("collection", []).append(sid)
+                d = duck_index[sid]
+                duck_line = (
+                    f"\n{d['emoji']} **{d['title']}** joined your collection "
+                    f"(cannot be gifted during the event)."
+                )
+            else:
+                d = duck_index[sid]
+                duck_line = f"\n{d['emoji']} **{d['title']}** — already owned."
+        await save_duck_state()
+        emoji = "🟢" if team == "nice" else "🔴"
+        color = WINTER_COLOR_NICE if team == "nice" else WINTER_COLOR_NAUGHTY
+        emb = discord.Embed(
+            description=(
+                f"# {emoji} Team {team.title()}\n"
+                f"Welcome to the snowball fight! Throw ⚪️ on other members' drops.\n"
+                f"-# Use `/snowstorm` for live scores."
+                f"{duck_line}"
+            ),
+            color=color,
+        )
+        await interaction.response.send_message(embed=emb, ephemeral=True)
+
+    @app_commands.command(name="snowstorm", description="Your winter snowball fight stats.")
+    async def snowstorm_cmd(self, interaction: discord.Interaction):
+        if not is_winter_event() and not winter_state.get("finished"):
+            return await interaction.response.send_message(
+                "❄️ The winter event isn't running right now.", ephemeral=True
+            )
+        uid = str(interaction.user.id)
+        if not winter_team_of(uid):
+            return await interaction.response.send_message(
+                "You can't view this yet — pick a side with **/santa** first!",
+                ephemeral=True,
+            )
+        emb = build_snowstorm_embed(uid, interaction.user.display_name)
+        await interaction.response.send_message(embed=emb, ephemeral=True)
+
     @app_commands.command(name="purge", description="Staff: Full Moon Purge config (channel, ducks, toggle).")
     @app_commands.default_permissions(manage_guild=True)
     @app_commands.checks.has_permissions(manage_guild=True)
@@ -6951,17 +7676,6 @@ class DuckCog(commands.Cog):
         if interaction.guild is None:
             return await interaction.response.send_message("Guild only.", ephemeral=True)
         view = PurgeAdminView(interaction.guild)
-        await interaction.response.send_message(
-            embed=view.build_embed(), view=view, ephemeral=True
-        )
-
-    @app_commands.command(name="ty", description="Staff: Thanksgiving event config (toggle, channel, duck).")
-    @app_commands.default_permissions(manage_guild=True)
-    @app_commands.checks.has_permissions(manage_guild=True)
-    async def ty_cmd(self, interaction: discord.Interaction):
-        if interaction.guild is None:
-            return await interaction.response.send_message("Guild only.", ephemeral=True)
-        view = ThanksgivingAdminView(interaction.guild)
         await interaction.response.send_message(
             embed=view.build_embed(), view=view, ephemeral=True
         )
@@ -8166,125 +8880,6 @@ class DuckCog(commands.Cog):
     async def before_yearbook_week_loop(self):
         await self.bot.wait_until_ready()
 
-    async def _process_thanksgiving_message(self, message: discord.Message):
-        """Grant thanksgiving duck for valid 'I'm thankful for…' posts."""
-        if not thanksgiving_state.get("enabled"):
-            return
-        if message.author.bot or not message.guild:
-            return
-        ch_id = thanksgiving_state.get("channel_id")
-        duck_id = thanksgiving_state.get("duck_id")
-        if not ch_id or not duck_id or duck_id not in duck_index:
-            return
-        try:
-            if int(message.channel.id) != int(ch_id):
-                return
-        except (TypeError, ValueError):
-            return
-
-        body = _thanks_body_after_phrase(message.content or "")
-        if body is None:
-            return
-
-        uid = str(message.author.id)
-        # Normalize keys to str (old saves may have mixed types)
-        raw_subs = thanksgiving_state.setdefault("submissions", {})
-        subs = {str(k): v for k, v in raw_subs.items()}
-        thanksgiving_state["submissions"] = subs
-
-        # Multiple posts allowed — still only one duck (collection has no duplicates)
-        if len(body) < THANKS_MIN_CHARS:
-            try:
-                await message.delete()
-            except Exception:
-                pass
-            try:
-                await message.author.send(
-                    f"🦃 Your Thanksgiving post needs at least **{THANKS_MIN_CHARS}** "
-                    f"characters after “I'm thankful for…”. "
-                    f"Yours had **{len(body)}**. Try again with a fuller thought."
-                )
-            except Exception:
-                pass
-            return
-
-        rec = get_user_record(uid)
-        granted = False
-        if duck_id not in rec.get("collection", []):
-            rec.setdefault("collection", []).append(duck_id)
-            granted = True
-        # Track latest valid post (delete-to-revoke still uses this)
-        subs[uid] = int(message.id)
-        await save_duck_state()
-        print(
-            f"[thanksgiving] uid={uid} duck={duck_id} granted={granted} "
-            f"msg={message.id} body_len={len(body)}"
-        )
-        try:
-            await message.add_reaction("🦃")
-        except Exception as e:
-            print(f"[thanksgiving] reaction failed: {e}")
-
-    async def _revoke_thanksgiving(self, uid: str, reason: str):
-        """Remove thanksgiving duck and clear submission."""
-        subs = thanksgiving_state.setdefault("submissions", {})
-        if uid not in subs:
-            return
-        duck_id = thanksgiving_state.get("duck_id")
-        subs.pop(uid, None)
-        if duck_id:
-            rec = get_user_record(uid)
-            col = rec.get("collection") or []
-            if duck_id in col:
-                rec["collection"] = [d for d in col if d != duck_id]
-            favs = rec.get("favorites") or []
-            if duck_id in favs:
-                rec["favorites"] = [d for d in favs if d != duck_id]
-        await save_duck_state()
-        try:
-            user = await self.bot.fetch_user(int(uid))
-            await user.send(f"🦃 Your Thanksgiving duck was removed. Reason: {reason}")
-        except Exception:
-            pass
-
-    @commands.Cog.listener()
-    async def on_raw_message_delete(self, payload: discord.RawMessageDeleteEvent):
-        if not thanksgiving_state.get("enabled"):
-            return
-        ch_id = thanksgiving_state.get("channel_id")
-        if not ch_id or payload.channel_id != int(ch_id):
-            return
-        subs = thanksgiving_state.get("submissions") or {}
-        for uid, mid in list(subs.items()):
-            if int(mid) == int(payload.message_id):
-                await self._revoke_thanksgiving(uid, "your post was deleted.")
-                break
-
-    @commands.Cog.listener()
-    async def on_raw_message_edit(self, payload: discord.RawMessageUpdateEvent):
-        if not thanksgiving_state.get("enabled"):
-            return
-        ch_id = thanksgiving_state.get("channel_id")
-        if not ch_id or payload.channel_id != int(ch_id):
-            return
-        subs = thanksgiving_state.get("submissions") or {}
-        uid = None
-        for u, mid in subs.items():
-            if int(mid) == int(payload.message_id):
-                uid = u
-                break
-        if not uid:
-            return
-        data = payload.data or {}
-        content = data.get("content") or ""
-        body = _thanks_body_after_phrase(content)
-        if body is None or len(body) < THANKS_MIN_CHARS:
-            await self._revoke_thanksgiving(
-                uid,
-                f"your post no longer starts with “I'm thankful for…” "
-                f"or dropped under {THANKS_MIN_CHARS} characters.",
-            )
-
     @tasks.loop(minutes=1)
     async def full_moon_purge_loop(self):
         """Auto full-moon purge: 1h warning, 24h window, activate 1 moon duck."""
@@ -8594,6 +9189,12 @@ class DuckCog(commands.Cog):
                 f"{member.display_name} already owns that duck — no duplicates allowed.",
                 ephemeral=True,
             )
+        if winter_is_no_gift_duck(duck_id):
+            return await interaction.response.send_message(
+                "That duck is bound by winter magic — it **cannot** be gifted "
+                "(even with Santa).",
+                ephemeral=True,
+            )
 
         duck_info = duck_index.get(duck_id)
         duck_title = duck_info["title"] if duck_info else duck
@@ -8662,6 +9263,19 @@ class DuckCog(commands.Cog):
             ]
             color = discord.Color.from_str("#000000")
             footer = "📶 Attempting to reconnect.."
+        elif is_winter_event():
+            sn = int(winter_state.get("score_nice") or 0)
+            sa = int(winter_state.get("score_naughty") or 0)
+            lines = [
+                "# ❄️ Winter Snowstorm",
+                drop_line,
+                eggs_line,
+                fortune_line,
+                f"🟢 {winter_pad3(sn)} | {winter_pad3(sa)} 🔴",
+                "-# ⚪️ Snowball on drops · /santa to join · /snowstorm for stats",
+            ]
+            color = discord.Color.from_str("#A5F2F3")
+            footer = "Naughty vs Nice"
         else:
             if chance <= 8:
                 label = "🌦️ Calm"
@@ -9689,115 +10303,5 @@ class PurgeDucksModal(discord.ui.Modal):
             parts.append("⚠️ Not found: " + ", ".join(missing))
         await interaction.response.send_message(
             "\n".join(parts) or "Nothing changed.",
-            ephemeral=True,
-        )
-
-
-
-class ThanksgivingAdminView(discord.ui.View):
-    """Staff /ty — Thanksgiving toggle + channel + reward duck."""
-
-    def __init__(self, guild: discord.Guild):
-        super().__init__(timeout=300)
-        self.guild = guild
-
-    def build_embed(self) -> discord.Embed:
-        st = thanksgiving_state
-        on = bool(st.get("enabled"))
-        ch = f"<#{st['channel_id']}>" if st.get("channel_id") else "— not set —"
-        duck_id = st.get("duck_id")
-        duck = duck_index.get(duck_id) if duck_id else None
-        duck_s = f"{duck['emoji']} **{duck['title']}**" if duck else "— not set —"
-        n = len(st.get("submissions") or {})
-        lines = [
-            "# 🦃 Thanksgiving",
-            f"**Status:** {'ON' if on else 'OFF'}",
-            f"**Channel:** {ch}",
-            f"**Reward duck:** {duck_s}",
-            f"**Submissions:** **{n}**",
-            "",
-            "-# Posts must **start with** **I'm thankful for…**",
-            f"-# At least **{THANKS_MIN_CHARS}** characters after that phrase (spaces count)",
-            "-# Multiple posts OK · duck only once · delete/edit-below-min removes the duck",
-        ]
-        return discord.Embed(
-            description="\n".join(lines),
-            color=discord.Color.dark_gold() if on else discord.Color.dark_grey(),
-        )
-
-    @discord.ui.button(label="Toggle ON/OFF", style=discord.ButtonStyle.primary, emoji="🦃")
-    async def toggle(self, interaction: discord.Interaction, button: discord.ui.Button):
-        thanksgiving_state["enabled"] = not bool(thanksgiving_state.get("enabled"))
-        if not thanksgiving_state["enabled"]:
-            # Turn off only — do not mass-revoke existing ducks
-            pass
-        await save_duck_state()
-        await interaction.response.edit_message(embed=self.build_embed(), view=self)
-        await interaction.followup.send(
-            f"Thanksgiving is now **{'ON' if thanksgiving_state['enabled'] else 'OFF'}**.",
-            ephemeral=True,
-        )
-
-    @discord.ui.button(label="Set channel", style=discord.ButtonStyle.secondary, emoji="📢")
-    async def set_channel(self, interaction: discord.Interaction, button: discord.ui.Button):
-        view = discord.ui.View(timeout=120)
-        select = discord.ui.ChannelSelect(
-            placeholder="Thanksgiving channel",
-            channel_types=[discord.ChannelType.text],
-            min_values=1,
-            max_values=1,
-        )
-
-        async def on_select(inter: discord.Interaction):
-            thanksgiving_state["channel_id"] = int(inter.data["values"][0])
-            await save_duck_state()
-            await inter.response.edit_message(
-                content=f"Thanksgiving channel set to <#{thanksgiving_state['channel_id']}>.",
-                view=None,
-            )
-
-        select.callback = on_select
-        view.add_item(select)
-        await interaction.response.send_message(
-            "Pick the channel for “I'm thankful for…” posts:",
-            view=view,
-            ephemeral=True,
-        )
-
-    @discord.ui.button(label="Set duck", style=discord.ButtonStyle.secondary, emoji="🦆")
-    async def set_duck(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.send_modal(ThanksgivingDuckModal(self))
-
-
-class ThanksgivingDuckModal(discord.ui.Modal, title="Thanksgiving reward duck"):
-    title_input = discord.ui.TextInput(
-        label="Duck title",
-        placeholder="Exact or close duck name",
-        max_length=100,
-    )
-
-    def __init__(self, parent: ThanksgivingAdminView):
-        super().__init__()
-        self.parent = parent
-
-    async def on_submit(self, interaction: discord.Interaction):
-        raw = str(self.title_input.value).strip()
-        did = slugify(raw)
-        duck = duck_index.get(did)
-        if not duck:
-            # fuzzy: first title contains
-            for k, d in duck_index.items():
-                if raw.casefold() in d.get("title", "").casefold():
-                    duck = d
-                    did = k
-                    break
-        if not duck:
-            return await interaction.response.send_message(
-                f"No duck matching **{raw}**.", ephemeral=True
-            )
-        thanksgiving_state["duck_id"] = did
-        await save_duck_state()
-        await interaction.response.send_message(
-            f"Thanksgiving duck set to {duck['emoji']} **{duck['title']}**.",
             ephemeral=True,
         )
