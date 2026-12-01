@@ -454,6 +454,7 @@ winter_state: dict = {
     "pot_nice": 0,               # +1 per nice throw
     "pot_naughty": 0,
     "egg_pot": 0,                # legacy
+    "egg_emoji_frozen": "🧊",    # /hatch frozen · set in Winter menu
     # uid -> {team, snowballs, gifts, snowballed_drops}
     "players": {},
 }
@@ -1700,6 +1701,7 @@ def default_user_record():
         "inventory_fresh": 0,
         "inventory_rotten": 0,
         "inventory_error": 0,  # never rots; hidden in UI until > 0
+        "inventory_frozen": 0,  # winter; never rots
         # FIFO batches of fresh eggs: {"amount": int, "acquired_at": float}
         "egg_batches": [],
         "last_qualifying_activity_at": None,
@@ -1737,6 +1739,8 @@ def egg_emoji(kind: str = "fresh") -> str:
         return environment_state.get("egg_emoji_rotten") or "🦠"
     if kind == "error":
         return environment_state.get("egg_emoji_error") or "🪲"
+    if kind == "frozen":
+        return winter_state.get("egg_emoji_frozen") or "🧊"
     return environment_state.get("egg_emoji_fresh") or "🥚"
 
 
@@ -2110,17 +2114,24 @@ def _sync_inventory_total(rec: dict) -> None:
         int(rec.get("inventory_fresh") or 0)
         + int(rec.get("inventory_rotten") or 0)
         + int(rec.get("inventory_error") or 0)
+        + int(rec.get("inventory_frozen") or 0)
     )
 
 
 def _migrate_egg_inventory(rec: dict) -> None:
     """One-time: old single inventory → all fresh with one batch."""
-    if "inventory_fresh" in rec and "inventory_rotten" in rec and "inventory_error" in rec:
+    if (
+        "inventory_fresh" in rec
+        and "inventory_rotten" in rec
+        and "inventory_error" in rec
+    ):
+        rec.setdefault("inventory_frozen", 0)
         return
     inv = int(rec.get("inventory") or 0)
     rec["inventory_fresh"] = inv
     rec["inventory_rotten"] = 0
     rec["inventory_error"] = 0
+    rec["inventory_frozen"] = 0
     rec["egg_batches"] = [{"amount": inv, "acquired_at": time.time()}] if inv > 0 else []
     _sync_inventory_total(rec)
 
@@ -2242,6 +2253,7 @@ def get_user_record(discord_id: str) -> dict:
     rec.setdefault("inventory_fresh", 0)
     rec.setdefault("inventory_rotten", 0)
     rec.setdefault("inventory_error", 0)
+    rec.setdefault("inventory_frozen", 0)
     # Scheduled rot only (max once / 12h) — not every inventory glance
     maybe_apply_egg_rot(rec)
     if rec["nest_locked"] > int(rec.get("inventory_fresh") or 0):
@@ -2382,6 +2394,8 @@ def add_eggs(discord_id: str, amount: int, kind: str = "fresh", *, skip_status_m
         rec["inventory_rotten"] = int(rec.get("inventory_rotten") or 0) + amount
     elif kind == "error":
         rec["inventory_error"] = int(rec.get("inventory_error") or 0) + amount
+    elif kind == "frozen":
+        rec["inventory_frozen"] = int(rec.get("inventory_frozen") or 0) + amount
     else:
         rec["inventory_fresh"] = int(rec.get("inventory_fresh") or 0) + amount
         batches = rec.setdefault("egg_batches", [])
@@ -3037,6 +3051,12 @@ def try_spend_one_egg_of_kind(discord_id: str, kind: str) -> str | None:
         rec["inventory_error"] = int(rec["inventory_error"]) - 1
         _sync_inventory_total(rec)
         return "error"
+    if kind == "frozen":
+        if int(rec.get("inventory_frozen") or 0) < 1:
+            return None
+        rec["inventory_frozen"] = int(rec["inventory_frozen"]) - 1
+        _sync_inventory_total(rec)
+        return "frozen"
     return None
 
 
@@ -3047,6 +3067,8 @@ def _inventory_count_for_kind(rec: dict, kind: str) -> int:
         return int(rec.get("inventory_rotten") or 0)
     if kind == "error":
         return int(rec.get("inventory_error") or 0)
+    if kind == "frozen":
+        return int(rec.get("inventory_frozen") or 0)
     return 0
 
 
@@ -3057,11 +3079,40 @@ def resolve_hatch(
     skip_yearbook: bool = False,
     skip_bonus: bool = False,
 ):
-    """Roll one hatch. egg_kind: fresh | rotten | error.
+    """Roll one hatch. egg_kind: fresh | rotten | error | frozen.
     Does NOT spend inventory — caller spends first.
     skip_yearbook: nest eggs must not affect any Yearbook category.
     skip_bonus: nest-won eggs never grant duplicate bonus eggs.
     """
+    # Frozen → winter pool only (never rots; no error-egg side rolls)
+    if egg_kind == "frozen":
+        duck_id = roll_winter_duck_id()
+        if duck_id is None:
+            return None
+        rec = get_user_record(discord_id)
+        duck = duck_index[duck_id]
+        is_duplicate = duck_id in rec["collection"]
+        if is_duplicate:
+            add_eggs(discord_id, WINTER_DUPE_CONVERT_EGGS, kind="fresh")
+        else:
+            rec["collection"].append(duck_id)
+        p = winter_player(discord_id)
+        if p is not None:
+            p["gifts"] = int(p.get("gifts") or 0) + 1
+        if not skip_yearbook:
+            yb_add_luck(discord_id, duck)
+        return {
+            "duck_id": duck_id,
+            "title": duck["title"],
+            "emoji": duck["emoji"],
+            "rarity": duck["rarity"],
+            "duplicate": is_duplicate,
+            "bonus_egg": False,
+            "error_egg_gained": False,
+            "egg_kind": "frozen",
+            "dupe_eggs": WINTER_DUPE_CONVERT_EGGS if is_duplicate else 0,
+        }
+
     error_egg = egg_kind == "error"
     rotten = egg_kind == "rotten"
     lucky = (not rotten) and (not error_egg) and is_pond_perk("lucky", discord_id)
@@ -3760,21 +3811,11 @@ class EggDropView(discord.ui.View):
 
         gift_line = ""
         if random.random() < WINTER_SNOWBALL_EGG_CHANCE:
-            result = winter_try_grant_egg(thrower)
-            if result:
-                if result["duplicate"]:
-                    gift_line = (
-                        f"\n🎁 Winter gift! {result['emoji']} **{result['title']}** "
-                        f"— duplicate → **{result.get('dupe_eggs', WINTER_DUPE_CONVERT_EGGS)}** fresh eggs"
-                    )
-                else:
-                    gift_line = (
-                        f"\n🎁 Winter gift! {result['emoji']} **{result['title']}** "
-                        f"joined your collection!"
-                    )
-            else:
-                add_eggs(thrower, WINTER_SNOWBALL_FAIL_EGGS, kind="fresh")
-                gift_line = f"\n🪺 Winter pool empty — **{WINTER_SNOWBALL_FAIL_EGGS}** fresh eggs instead."
+            add_eggs(thrower, 1, kind="frozen")
+            gift_line = (
+                f"\n{egg_emoji('frozen')} You found a **frozen egg**! "
+                f"Hatch it with `/hatch` → **Frozen**."
+            )
         else:
             add_eggs(thrower, WINTER_SNOWBALL_FAIL_EGGS, kind="fresh")
             gift_line = f"\n🪺 **{WINTER_SNOWBALL_FAIL_EGGS}** fresh eggs from the snowball!"
@@ -4468,6 +4509,7 @@ class WinterAdminView(discord.ui.View):
             f"**Nice join duck:** {nice_duck_s}",
             f"**Naughty join duck:** {naughty_duck_s}",
             f"**Winter pool:** {len(wducks)} ducks · 99% tier **{common_n}** · 1% tier **{rare_n}**",
+            f"**Frozen egg emoji:** {st.get('egg_emoji_frozen') or '🧊'}",
             "-# Pool: legendary & below → 99% · secret+ → 1%",
         ]
         return discord.Embed(description="\n".join(lines), color=WINTER_COLOR_ICE)
@@ -4512,6 +4554,10 @@ class WinterAdminView(discord.ui.View):
     @discord.ui.button(label="Team ducks", style=discord.ButtonStyle.secondary, emoji="🎅")
     async def set_santa_duck(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.send_modal(WinterTeamDucksModal(self))
+
+    @discord.ui.button(label="Frozen emoji", style=discord.ButtonStyle.secondary, emoji="🧊")
+    async def set_frozen_emoji(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(WinterFrozenEmojiModal(self))
 
     @discord.ui.button(label="Winter ducks", style=discord.ButtonStyle.secondary, emoji="🎁")
     async def set_winter_ducks(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -4567,6 +4613,30 @@ class WinterRolePickView(discord.ui.View):
         await interaction.response.edit_message(
             content=f"Naughty role set to <@&{role_id}>.",
             view=None,
+        )
+
+
+class WinterFrozenEmojiModal(discord.ui.Modal, title="Frozen egg emoji"):
+    emoji_in = discord.ui.TextInput(
+        label="Emoji for frozen eggs",
+        placeholder="🧊 or a custom emoji",
+        max_length=80,
+        required=True,
+    )
+
+    def __init__(self, parent: "WinterAdminView"):
+        super().__init__()
+        self.parent = parent
+        cur = winter_state.get("egg_emoji_frozen") or "🧊"
+        self.emoji_in.default = str(cur)[:80]
+
+    async def on_submit(self, interaction: discord.Interaction):
+        val = str(self.emoji_in.value or "").strip() or "🧊"
+        winter_state["egg_emoji_frozen"] = val
+        await save_duck_state()
+        await interaction.response.send_message(
+            f"Frozen egg emoji set to {val}",
+            ephemeral=True,
         )
 
 
@@ -9418,6 +9488,7 @@ class DuckCog(commands.Cog):
         fresh_n = int(rec.get("inventory_fresh") or 0)
         rotten_n = int(rec.get("inventory_rotten") or 0)
         error_n = int(rec.get("inventory_error") or 0)
+        frozen_n = int(rec.get("inventory_frozen") or 0)
         total = rec["inventory"]
         egg_lines = (
             f"{egg_emoji('fresh')} **Fresh: {fresh_n}**\n"
@@ -9425,6 +9496,8 @@ class DuckCog(commands.Cog):
         )
         if error_n > 0:
             egg_lines += f"{egg_emoji('error')} **Error: {error_n}**\n"
+        if frozen_n > 0 or is_winter_event():
+            egg_lines += f"{egg_emoji('frozen')} **Frozen: {frozen_n}**\n"
         description = (
             f"## {egg_emoji('fresh')} You have **{total}** egg(s) stored\n"
             f"{egg_lines}"
@@ -9464,6 +9537,7 @@ class DuckCog(commands.Cog):
         app_commands.Choice(name="Fresh", value="fresh"),
         app_commands.Choice(name="Rotten", value="rotten"),
         app_commands.Choice(name="Error", value="error"),
+        app_commands.Choice(name="Frozen", value="frozen"),
     ])
     async def open_eggs(
         self,
@@ -9481,7 +9555,12 @@ class DuckCog(commands.Cog):
         await interaction.response.defer()
         discord_id = str(interaction.user.id)
         rec = get_user_record(discord_id)
-        egg_kind = type.value  # fresh | rotten | error
+        egg_kind = type.value  # fresh | rotten | error | frozen
+        # Frozen option is for the winter event; leftover frozen eggs remain hatchable after
+        if egg_kind == "frozen" and not is_winter_event() and int(rec.get("inventory_frozen") or 0) < 1:
+            return await interaction.followup.send(
+                f"{egg_emoji('frozen')} **Frozen** eggs are only available during the winter event."
+            )
         available = _inventory_count_for_kind(rec, egg_kind)
         em = egg_emoji(egg_kind)
 
@@ -9549,6 +9628,10 @@ class DuckCog(commands.Cog):
                 return await interaction.followup.send(
                     "No ERROR ducks are active in the pool right now — nothing could be hatched."
                 )
+            if egg_kind == "frozen":
+                return await interaction.followup.send(
+                    "No winter ducks are in the frozen pool right now — nothing could be hatched."
+                )
             return await interaction.followup.send(
                 "The pool is currently empty — nothing could be hatched."
             )
@@ -9557,11 +9640,12 @@ class DuckCog(commands.Cog):
         for r in results:
             g = grouped.setdefault(r["duck_id"], {
                 "emoji": r["emoji"], "title": r["title"], "rarity": r["rarity"],
-                "count": 0, "bonus_eggs": 0,
+                "count": 0, "bonus_eggs": 0, "dupe_eggs": 0,
             })
             g["count"] += 1
             if r["bonus_egg"]:
                 g["bonus_eggs"] += 1
+            g["dupe_eggs"] += int(r.get("dupe_eggs") or 0)
 
         lines = [f"{em} Opened **{len(results)}** {egg_kind} egg(s):"]
         if capped:
@@ -9572,6 +9656,8 @@ class DuckCog(commands.Cog):
             )
         for duck_id, g in grouped.items():
             bonus = f" · 🍀+{g['bonus_eggs']} bonus egg(s)" if g["bonus_eggs"] else ""
+            if g.get("dupe_eggs"):
+                bonus += f" · 🪺+{g['dupe_eggs']} fresh from duplicate(s)"
             err_mark = " 💢" if duck_index.get(duck_id, {}).get("is_error") else ""
             entry = (
                 f"{g['emoji']} {g['title']} (x{g['count']}) — "
