@@ -638,7 +638,7 @@ def build_snowstorm_embed(uid: str, display_name: str) -> discord.Embed:
     lines = [
         team_line,
         f"-# ⚪️ Snowballs thrown: **{snowballs}**",
-        f"-# 🎁 Gifts found: **{gifts}**",
+        f"-# {egg_emoji('frozen')} Eggs found: **{gifts}**",
         f"-# 🧝 Elves: **{elves}/{elves_max}**",
         "",
         "## Score",
@@ -3096,9 +3096,6 @@ def resolve_hatch(
             add_eggs(discord_id, WINTER_DUPE_CONVERT_EGGS, kind="fresh")
         else:
             rec["collection"].append(duck_id)
-        p = winter_player(discord_id)
-        if p is not None:
-            p["gifts"] = int(p.get("gifts") or 0) + 1
         if not skip_yearbook:
             yb_add_luck(discord_id, duck)
         return {
@@ -3812,6 +3809,7 @@ class EggDropView(discord.ui.View):
         gift_line = ""
         if random.random() < WINTER_SNOWBALL_EGG_CHANCE:
             add_eggs(thrower, 1, kind="frozen")
+            p["gifts"] = int(p.get("gifts") or 0) + 1  # frozen eggs found
             gift_line = (
                 f"\n{egg_emoji('frozen')} You found a **frozen egg**! "
                 f"Hatch it with `/hatch` → **Frozen**."
@@ -7737,7 +7735,7 @@ class DuckCog(commands.Cog):
                 ephemeral=True,
             )
         emb = build_snowstorm_embed(uid, interaction.user.display_name)
-        await interaction.response.send_message(embed=emb, ephemeral=True)
+        await interaction.response.send_message(embed=emb)
 
     @app_commands.command(name="purge", description="Staff: Full Moon Purge config (channel, ducks, toggle).")
     @app_commands.default_permissions(manage_guild=True)
