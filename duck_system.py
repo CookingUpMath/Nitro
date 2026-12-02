@@ -114,6 +114,12 @@ EGG_COUNT_WEIGHTS = [
     (10, 2.0),  # rare high day
 ]
 
+# Winter event weather bands (while Naughty vs Nice is live)
+WINTER_MIN_CHANCE = 10.0
+WINTER_MAX_CHANCE = 15.0
+WINTER_EGG_MIN = 5
+WINTER_EGG_MAX = 15
+
 # --- Karma ---
 HEART_EMOJI_ID = 1295255068483784786  # <:D_ZLove:...>
 WAVE_EMOJI = "👋"  # unicode, not a custom emoji — matched by name, not ID
@@ -1428,6 +1434,17 @@ def _roll_egg_count() -> int:
     return random.choices(counts, weights=weights, k=1)[0]
 
 
+def _roll_winter_egg_count() -> int:
+    return random.randint(WINTER_EGG_MIN, WINTER_EGG_MAX)
+
+
+def _roll_winter_drop_chance() -> float:
+    return round(
+        random.triangular(WINTER_MIN_CHANCE, WINTER_MAX_CHANCE, WINTER_MIN_CHANCE),
+        2,
+    )
+
+
 def is_error_mode() -> bool:
     return bool(environment_state.get("error_mode"))
 
@@ -1614,19 +1631,35 @@ async def ensure_environment_for_today() -> dict:
         today_str = time.strftime("%Y-%m-%d", time.gmtime())
         if environment_state.get("date") != today_str:
             environment_state["date"] = today_str
-            environment_state["egg_count"] = _roll_egg_count()
+            environment_state["egg_count"] = (
+                _roll_winter_egg_count() if is_winter_event() else _roll_egg_count()
+            )
             await save_duck_state()
         return environment_state
 
     today_str = time.strftime("%Y-%m-%d", time.gmtime())
     if environment_state.get("date") != today_str:
-        chance = round(
-            random.triangular(ENVIRONMENT_MIN_CHANCE, ENVIRONMENT_MAX_CHANCE, ENVIRONMENT_MIN_CHANCE), 2
-        )
         environment_state["date"] = today_str
-        environment_state["drop_chance_percent"] = chance
-        environment_state["egg_count"] = _roll_egg_count()
+        if is_winter_event():
+            environment_state["drop_chance_percent"] = _roll_winter_drop_chance()
+            environment_state["egg_count"] = _roll_winter_egg_count()
+        else:
+            environment_state["drop_chance_percent"] = round(
+                random.triangular(
+                    ENVIRONMENT_MIN_CHANCE, ENVIRONMENT_MAX_CHANCE, ENVIRONMENT_MIN_CHANCE
+                ),
+                2,
+            )
+            environment_state["egg_count"] = _roll_egg_count()
         await save_duck_state()
+    elif is_winter_event():
+        # Keep live day inside winter bands if event was toggled mid-day
+        ch = float(environment_state.get("drop_chance_percent") or 0)
+        eggs = int(environment_state.get("egg_count") or 0)
+        if ch < WINTER_MIN_CHANCE or ch > WINTER_MAX_CHANCE or eggs < WINTER_EGG_MIN or eggs > WINTER_EGG_MAX:
+            environment_state["drop_chance_percent"] = _roll_winter_drop_chance()
+            environment_state["egg_count"] = _roll_winter_egg_count()
+            await save_duck_state()
     return environment_state
 
 
@@ -9332,15 +9365,17 @@ class DuckCog(commands.Cog):
             color = discord.Color.from_str("#000000")
             footer = "📶 Attempting to reconnect.."
         elif is_winter_event():
-            sn = int(winter_state.get("score_nice") or 0)
-            sa = int(winter_state.get("score_naughty") or 0)
             lines = [
                 "# ❄️ Winter Snowstorm",
                 drop_line,
                 eggs_line,
                 fortune_line,
-                f"🟢 {winter_pad3(sn)} | {winter_pad3(sa)} 🔴",
-                "-# ⚪️ Snowball on drops · /santa to join · /snowstorm for stats",
+                "",
+                (
+                    f"-# ⚪️ Snowball on drops · /santa to join · /snowstorm for stats"
+                    f" · Drops **{WINTER_MIN_CHANCE:g}–{WINTER_MAX_CHANCE:g}%**"
+                    f" · Eggs **{WINTER_EGG_MIN}–{WINTER_EGG_MAX}**"
+                ),
             ]
             color = discord.Color.from_str("#A5F2F3")
             footer = "Naughty vs Nice"
