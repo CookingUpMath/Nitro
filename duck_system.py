@@ -3583,7 +3583,7 @@ class AirDropSnowballView(discord.ui.View):
         btn = discord.ui.Button(
             label="Snowball",
             style=discord.ButtonStyle.secondary,
-            emoji="⚪️",
+            emoji="⚪",
             custom_id=f"air_snow:{active.get('created_at')}:{id(self)}",
         )
         btn.callback = self.on_snowball
@@ -3703,7 +3703,7 @@ class EggDropView(discord.ui.View):
             snow_btn = discord.ui.Button(
                 label="Snowball",
                 style=sb_style,
-                emoji="⚪️",
+                emoji="⚪",
                 custom_id=f"egg_snow:{owner_id}:{id(self)}",
             )
             snow_btn.callback = self.snowball
