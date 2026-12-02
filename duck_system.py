@@ -2788,6 +2788,18 @@ def build_air_drop_announce_embed(
                 f"First **{slots}** people to react {emoji} to this post "
                 f"get **{eggs}** eggs each!"
             )
+    elif kind == "snowball":
+        title = "# 🎯 Egg Drop"
+        if slots == 1:
+            body = (
+                f"First person to hit ⚪️ **Snowball** gets **{eggs}** eggs "
+                f"+ **1** team point!"
+            )
+        else:
+            body = (
+                f"First **{slots}** people to hit ⚪️ **Snowball** get **{eggs}** eggs each "
+                f"+ **1** team point!"
+            )
     else:
         title = "# 🎯 Egg Drop"
         if slots == 1:
@@ -3558,6 +3570,94 @@ def format_egg_channel_name(count: int) -> str:
 ###############################################
 #                 UI: VIEWS                   #
 ###############################################
+
+
+class AirDropSnowballView(discord.ui.View):
+    """Winter air drop — grey snowball; first N teamed members claim eggs + 1 team point."""
+
+    def __init__(self, cog: "DuckCog", guild_id: str, active: dict):
+        super().__init__(timeout=float(AIR_DROP_EXPIRY_SECONDS))
+        self.cog = cog
+        self.guild_id = str(guild_id)
+        self.active = active
+        btn = discord.ui.Button(
+            label="Snowball",
+            style=discord.ButtonStyle.secondary,
+            emoji="⚪️",
+            custom_id=f"air_snow:{active.get('created_at')}:{id(self)}",
+        )
+        btn.callback = self.on_snowball
+        self.add_item(btn)
+
+    async def on_snowball(self, interaction: discord.Interaction):
+        if interaction.user.bot:
+            return
+        if not is_winter_event():
+            return await interaction.response.send_message(
+                "The snowstorm isn't active.", ephemeral=True
+            )
+        uid = str(interaction.user.id)
+        team = winter_team_of(uid)
+        if not team:
+            return await interaction.response.send_message(
+                "Pick a side with **/santa** before throwing snowballs!",
+                ephemeral=True,
+            )
+        # Resolve live active matching this drop
+        state = get_air_drop_state(self.guild_id)
+        mid = int(self.active.get("message_id") or 0)
+        cur = None
+        for key in ("active", "secondary"):
+            cand = state.get(key)
+            if cand and int(cand.get("message_id") or 0) == mid:
+                cur = cand
+                break
+        if not cur or cur.get("kind") != "snowball":
+            return await interaction.response.send_message(
+                "This snowball drop is over.", ephemeral=True
+            )
+        created = float(cur.get("created_at") or 0)
+        if created and (time.time() - created) > AIR_DROP_EXPIRY_SECONDS:
+            return await interaction.response.send_message(
+                "This drop has expired.", ephemeral=True
+            )
+        winners = cur.setdefault("winners", [])
+        if uid in winners or uid in (cur.get("ghost_wins") or []):
+            return await interaction.response.send_message(
+                "You already claimed this drop!", ephemeral=True
+            )
+        slots = max(1, int(cur.get("slots") or 1))
+        is_ghost = is_phantom_perk(uid)
+        if not is_ghost and len(winners) >= slots:
+            return await interaction.response.send_message(
+                "All snowball slots are taken!", ephemeral=True
+            )
+
+        await interaction.response.defer(ephemeral=True)
+        # Team point (ghosts still score for their team)
+        if team == "nice":
+            winter_state["score_nice"] = int(winter_state.get("score_nice") or 0) + 1
+            winter_state["pot_nice"] = int(winter_state.get("pot_nice") or 0) + 1
+        else:
+            winter_state["score_naughty"] = int(winter_state.get("score_naughty") or 0) + 1
+            winter_state["pot_naughty"] = int(winter_state.get("pot_naughty") or 0) + 1
+        p = winter_player(uid)
+        if p is not None:
+            p["snowballs"] = int(p.get("snowballs") or 0) + 1
+
+        channel = interaction.channel
+        await self.cog._complete_air_drop(self.guild_id, channel, interaction.user, cur)
+        sn = int(winter_state.get("score_nice") or 0)
+        sa = int(winter_state.get("score_naughty") or 0)
+        team_emoji = "🟢" if team == "nice" else "🔴"
+        try:
+            await interaction.followup.send(
+                f"{team_emoji} **+1** for **{team.title()}**! "
+                f"Score 🟢 {winter_pad3(sn)} | {winter_pad3(sa)} 🔴",
+                ephemeral=True,
+            )
+        except Exception:
+            pass
 
 
 class EggDropView(discord.ui.View):
@@ -8546,11 +8646,29 @@ class DuckCog(commands.Cog):
 
     async def _post_air_drop(self, guild: discord.Guild, guild_id: str, channel: discord.TextChannel):
         eggs = random.randint(AIR_DROP_EGGS_MIN, AIR_DROP_EGGS_MAX)
-        kind = random.choice(["messages", "reaction"])
+        if is_winter_event():
+            kind = random.choice(["messages", "reaction", "snowball"])
+        else:
+            kind = random.choice(["messages", "reaction"])
         slots = roll_air_drop_slots()
 
         view = None
-        if kind == "reaction":
+        if kind == "snowball":
+            embed = build_air_drop_announce_embed(
+                eggs, kind="snowball", slots=slots
+            )
+            active = {
+                "kind": "snowball",
+                "channel_id": channel.id,
+                "message_id": None,
+                "eggs": eggs,
+                "slots": slots,
+                "winners": [],
+                "created_at": time.time(),
+                "progress": {},
+            }
+            view = AirDropSnowballView(self, guild_id, active)
+        elif kind == "reaction":
             emoji = random.choice(AIR_DROP_REACTION_EMOJIS)
             embed = build_air_drop_announce_embed(
                 eggs, kind="reaction", emoji=emoji, slots=slots
