@@ -3689,14 +3689,17 @@ class EggDropView(discord.ui.View):
             steal_btn.callback = self.steal
             self.add_item(steal_btn)
 
-        # Winter: snowball for others; restyle hatch grey after items exist
-        if is_winter_event() and winter_team_of(str(owner_id)):
+        # Winter: snowball on every drop
+        # Teamed owner → opposing team color (Nice drop = red, Naughty drop = green)
+        # Unteamed owner → grey (either team can throw for points)
+        if is_winter_event():
             owner_team = winter_team_of(str(owner_id))
-            # Button color = opposing team
             if owner_team == "nice":
-                sb_style = discord.ButtonStyle.danger  # red / naughty
+                sb_style = discord.ButtonStyle.danger  # red — Naughty throws
+            elif owner_team == "naughty":
+                sb_style = discord.ButtonStyle.success  # green — Nice throws
             else:
-                sb_style = discord.ButtonStyle.success  # green / nice
+                sb_style = discord.ButtonStyle.secondary  # grey
             snow_btn = discord.ui.Button(
                 label="Snowball",
                 style=sb_style,
@@ -3705,9 +3708,6 @@ class EggDropView(discord.ui.View):
             )
             snow_btn.callback = self.snowball
             self.add_item(snow_btn)
-
-        # During winter, mute Hatch to secondary grey; snowball carries the color
-        if is_winter_event():
             for item in self.children:
                 if isinstance(item, discord.ui.Button) and item.label == "Hatch":
                     item.style = discord.ButtonStyle.secondary
@@ -3727,8 +3727,8 @@ class EggDropView(discord.ui.View):
             line += "\n-# 🚨 Purge — others can try **🥷 Steal** (50/50)"
         if is_pond_perk("rage", str(self.owner_id)):
             line += "\n-# 🤬 **Rage** — anyone but the finder can Hatch / Inventory these"
-        if is_winter_event() and winter_team_of(str(self.owner_id)):
-            line += "\n-# ⚪️ **Snowball** — other members can throw for their team"
+        if is_winter_event():
+            line += "\n-# ⚪️ **Snowball** — throw for your team"
         return line
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
