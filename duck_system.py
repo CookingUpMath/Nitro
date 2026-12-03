@@ -25,7 +25,7 @@ import time
 import random
 import uuid
 import asyncio
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone, timedelta, date
 from zoneinfo import ZoneInfo
 
 import discord
@@ -119,6 +119,10 @@ WINTER_MIN_CHANCE = 10.0
 WINTER_MAX_CHANCE = 15.0
 WINTER_EGG_MIN = 5
 WINTER_EGG_MAX = 15
+
+# 12 days leading up to Christmas Day 2026 (Eastern). Miss a day = no catch-up.
+ADVENT_START = date(2026, 12, 13)
+ADVENT_END = date(2026, 12, 24)
 
 # --- Karma ---
 HEART_EMOJI_ID = 1295255068483784786  # <:D_ZLove:...>
@@ -468,6 +472,15 @@ winter_state: dict = {
 
 def is_winter_event() -> bool:
     return bool(winter_state.get("enabled")) and not bool(winter_state.get("finished"))
+
+
+def is_advent_frozen_day(day: date | None = None) -> bool:
+    """True on Dec 13–24 2026 (Eastern) while the winter event is live."""
+    if not is_winter_event():
+        return False
+    if day is None:
+        day = datetime.now(ZoneInfo("America/New_York")).date()
+    return ADVENT_START <= day <= ADVENT_END
 
 
 def winter_player(uid: str) -> dict | None:
@@ -7404,6 +7417,25 @@ class DuckCog(commands.Cog):
         rec = get_user_record(discord_id)
         today_str = time.strftime("%Y-%m-%d", time.gmtime())
         state_changed = False
+
+        # --- Advent: 12 days before Christmas — first message that Eastern day = 1 frozen egg ---
+        # No catch-up. Counts as an egg found on /snowstorm if they are already on a team.
+        if is_advent_frozen_day():
+            advent_today = _eastern_today_str()
+            if rec.get("advent_frozen_date") != advent_today:
+                rec["advent_frozen_date"] = advent_today
+                add_eggs(discord_id, 1, kind="frozen", skip_status_mods=True)
+                p = winter_player(discord_id)
+                if p is not None:
+                    p["gifts"] = int(p.get("gifts") or 0) + 1
+                state_changed = True
+                try:
+                    await message.author.send(
+                        f"{egg_emoji('frozen')} Advent egg! **+1** frozen egg for chatting today.\n"
+                        f"-# Miss a day and it's gone."
+                    )
+                except Exception:
+                    pass
 
         # --- Daily egg: silent, first message after the 00:00 UTC reset ---
         if rec.get("last_daily_egg_date") != today_str:
