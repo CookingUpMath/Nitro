@@ -715,6 +715,7 @@ POND_PERKS = {
     "rewinder": ("⏪", "Rewinder", "uncommon"),
     "infected": ("🧪", "Infected", "uncommon"),
     "rotten_luck": ("🤢", "Rotten Luck", "uncommon"),
+    "yellow_snow": ("🟡", "Yellow Snowball", "uncommon"),
     "thief": ("🥷", "Thief", "rare"),
     "phantom": ("👻", "Phantom", "rare"),
     "magnetic": ("🧲", "Magnetic", "rare"),
@@ -733,7 +734,7 @@ POND_TIER_WEIGHTS = [
 # Within common: chance to be Nobody vs a real common perk
 POND_COMMON_NOBODY_WEIGHT = 55  # % of common rolls that are nobody
 POND_COMMON_PERK_IDS = ["charm", "blessed", "santa", "slippery", "mirror"]
-POND_UNCOMMON_PERK_IDS = ["lucky", "rewinder", "infected", "rotten_luck"]
+POND_UNCOMMON_PERK_IDS = ["lucky", "rewinder", "infected", "rotten_luck", "yellow_snow"]
 POND_RARE_PERK_IDS = ["thief", "phantom", "magnetic", "fragile", "hauler", "sunshine", "rage"]
 
 # Lucky hatcher: no common rolls — mass moved into higher tiers
@@ -755,6 +756,7 @@ pond_status_state: dict = {
     "status_text": "steady as usual",  # presence: EMOJI DisplayName or mood
     "perk_label": None,       # footer: "🪞 Mirror" or mood text
     "blessed_eggs_given": 0,
+    "yellow_snow_shots": 0,  # Yellow Snowball: shots that scored 2 pts this hour
     "mirror_pending": None,   # {"amount": int, "from_id": str} or None
     "charm_last_active_at": 0.0,  # last qualifying msg from Charm holder
 }
@@ -2019,6 +2021,8 @@ def roll_pond_status_selection() -> tuple[str | None, str | None, str]:
     for pid in candidates:
         if pid == "thief" and is_purge_mode():
             continue
+        if pid == "yellow_snow" and not is_winter_event():
+            continue
         filtered.append(pid)
     if not filtered:
         text = pick_pond_status_mood(chance)
@@ -2054,6 +2058,7 @@ async def rotate_pond_status(bot: commands.Bot) -> None:
     # Align to clock hours (ET), not a rolling 60 minutes from whenever we started
     pond_status_state["expires_at"] = next_pond_status_hour_ts()
     pond_status_state["blessed_eggs_given"] = 0
+    pond_status_state["yellow_snow_shots"] = 0
     pond_status_state["mirror_pending"] = None
     pond_status_state["charm_last_active_at"] = 0.0
     pond_status_state["holder_guild_id"] = None
@@ -2112,6 +2117,20 @@ def charm_is_hot() -> bool:
         return False
     last = float(pond_status_state.get("charm_last_active_at") or 0)
     return last > 0 and (time.time() - last) <= CHARM_ACTIVE_SECONDS
+
+
+YELLOW_SNOW_MAX_SHOTS = 10
+
+
+def yellow_snow_points(discord_id: str) -> int:
+    """Team points for one snowball. Yellow Snowball = 2 pts for the first 10 shots this hour."""
+    if not is_pond_perk("yellow_snow", discord_id):
+        return 1
+    used = int(pond_status_state.get("yellow_snow_shots") or 0)
+    if used >= YELLOW_SNOW_MAX_SHOTS:
+        return 1
+    pond_status_state["yellow_snow_shots"] = used + 1
+    return 2
 
 
 def effective_drop_chance_percent(discord_id: str | None = None) -> float:
@@ -3634,13 +3653,14 @@ class AirDropSnowballView(discord.ui.View):
             )
 
         await interaction.response.defer(ephemeral=True)
-        # Team point (ghosts still score for their team)
+        # Team point — Yellow Snowball doubles the first 10 shots this hour
+        pts = yellow_snow_points(uid)
         if team == "nice":
-            winter_state["score_nice"] = int(winter_state.get("score_nice") or 0) + 1
-            winter_state["pot_nice"] = int(winter_state.get("pot_nice") or 0) + 1
+            winter_state["score_nice"] = int(winter_state.get("score_nice") or 0) + pts
+            winter_state["pot_nice"] = int(winter_state.get("pot_nice") or 0) + pts
         else:
-            winter_state["score_naughty"] = int(winter_state.get("score_naughty") or 0) + 1
-            winter_state["pot_naughty"] = int(winter_state.get("pot_naughty") or 0) + 1
+            winter_state["score_naughty"] = int(winter_state.get("score_naughty") or 0) + pts
+            winter_state["pot_naughty"] = int(winter_state.get("pot_naughty") or 0) + pts
         p = winter_player(uid)
         if p is not None:
             p["snowballs"] = int(p.get("snowballs") or 0) + 1
@@ -3650,9 +3670,10 @@ class AirDropSnowballView(discord.ui.View):
         sn = int(winter_state.get("score_nice") or 0)
         sa = int(winter_state.get("score_naughty") or 0)
         team_emoji = "🟢" if team == "nice" else "🔴"
+        yellow = " 🟡" if pts > 1 else ""
         try:
             await interaction.followup.send(
-                f"{team_emoji} **+1** for **{team.title()}**! "
+                f"{team_emoji} **+{pts}**{yellow} for **{team.title()}**! "
                 f"Score 🟢 {winter_pad3(sn)} | {winter_pad3(sa)} 🔴",
                 ephemeral=True,
             )
@@ -3932,12 +3953,13 @@ class EggDropView(discord.ui.View):
             hit.append(mid)
             p["snowballed_drops"] = hit[-80:]
         p["snowballs"] = int(p.get("snowballs") or 0) + 1
+        pts = yellow_snow_points(thrower)
         if team == "nice":
-            winter_state["score_nice"] = int(winter_state.get("score_nice") or 0) + 1
-            winter_state["pot_nice"] = int(winter_state.get("pot_nice") or 0) + 1
+            winter_state["score_nice"] = int(winter_state.get("score_nice") or 0) + pts
+            winter_state["pot_nice"] = int(winter_state.get("pot_nice") or 0) + pts
         else:
-            winter_state["score_naughty"] = int(winter_state.get("score_naughty") or 0) + 1
-            winter_state["pot_naughty"] = int(winter_state.get("pot_naughty") or 0) + 1
+            winter_state["score_naughty"] = int(winter_state.get("score_naughty") or 0) + pts
+            winter_state["pot_naughty"] = int(winter_state.get("pot_naughty") or 0) + pts
 
         gift_line = ""
         if random.random() < WINTER_SNOWBALL_EGG_CHANCE:
@@ -3955,8 +3977,9 @@ class EggDropView(discord.ui.View):
         sn = int(winter_state.get("score_nice") or 0)
         sa = int(winter_state.get("score_naughty") or 0)
         team_emoji = "🟢" if team == "nice" else "🔴"
+        yellow = " 🟡" if pts > 1 else ""
         await interaction.followup.send(
-            f"{team_emoji} **+1** for **{team.title()}**! "
+            f"{team_emoji} **+{pts}**{yellow} for **{team.title()}**! "
             f"Score 🟢 {winter_pad3(sn)} | {winter_pad3(sa)} 🔴"
             f"\n-# Your snowballs: **{p['snowballs']}**"
             f"{gift_line}",
@@ -5469,6 +5492,8 @@ def build_perks_embed(discord_id: str) -> discord.Embed:
         "-# React 🧪 on unclaimed drops to rot them — you gain that many fresh eggs",
         "**`🤢` Rotten Luck**",
         "-# Your ground drops are rotten",
+        "**`🟡` Yellow Snowball**",
+        "-# Winter only · 2 points per snowball (first 10 shots this hour)",
         "## Rare",
         "**`🥷` Thief**",
         "-# React 🥷 to steal drops (50/50 | off on Purge)",
