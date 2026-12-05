@@ -335,8 +335,10 @@ CROWN_ROLE_EGGS = 5
 #   "pool_total": int (always starts at 8),
 #   "entries": {discord_id: eggs_donated_this_cycle},
 #   "last_reset_week": "2026-W32" | None  — guards against double-firing
+#   "last_winner_id": str | None  — blocked from entering the following week
 # }
 NEST_BASELINE = 8
+NEST_BASE_CAP = 250  # solo entrant cap; +250 per additional unique participant
 nest_state = {}
 
 
@@ -345,7 +347,29 @@ def get_nest_state(guild_id: str) -> dict:
     state.setdefault("pool_total", NEST_BASELINE)
     state.setdefault("entries", {})
     state.setdefault("last_reset_week", None)
+    state.setdefault("last_winner_id", None)
     return state
+
+
+def nest_participant_count(state: dict) -> int:
+    """Unique members with at least one entry this cycle."""
+    return sum(1 for v in (state.get("entries") or {}).values() if int(v or 0) > 0)
+
+
+def nest_individual_cap(state: dict, *, including_new: bool = False) -> int:
+    """Cap per person. Solo = 250; each additional unique participant raises it by 250.
+
+    including_new: count a brand-new entrant that isn't in entries yet.
+    """
+    n = nest_participant_count(state)
+    if including_new:
+        n += 1
+    return NEST_BASE_CAP * max(1, n)
+
+
+def is_nest_last_winner(state: dict, discord_id: str) -> bool:
+    last = state.get("last_winner_id")
+    return bool(last) and str(last) == str(discord_id)
 
 
 def is_nest_enabled(guild_id: str) -> bool:
@@ -1774,6 +1798,7 @@ def default_user_record():
         "gift_karma_cooldown_until": 0,
         # Pond status preferences (member-controlled via /perks)
         "perk_reminder": False,       # DM when selected (opt-in)
+        "perk_anonymous": False,      # status shows perk name only, not display name
         "perk_off_enabled": False,    # skip selection during local quiet hours
         "perk_off_start": 0,          # local hour 0–23 inclusive start
         "perk_off_end": 0,            # local hour 0–23 exclusive end (cross-midnight OK)
@@ -2091,8 +2116,12 @@ async def rotate_pond_status(bot: commands.Bot) -> None:
             pond_status_state["holder_guild_id"] = str(bot.guilds[0].id)
         if not display:
             display = "Someone"
-        # Presence: perk emoji + member display name only (legend is /perks)
-        status_text = f"{emoji} {display}"[:128]
+        # Anonymous: show perk name only (no display name)
+        holder_rec = get_user_record(holder_id)
+        if holder_rec.get("perk_anonymous"):
+            status_text = f"{emoji} {name}"[:128]
+        else:
+            status_text = f"{emoji} {display}"[:128]
     else:
         mood = status_text or pick_pond_status_mood()
         status_text = mood
@@ -2303,6 +2332,7 @@ def get_user_record(discord_id: str) -> dict:
     rec.setdefault("gift_karma_count", 0)
     rec.setdefault("gift_karma_cooldown_until", 0)
     rec.setdefault("perk_reminder", False)
+    rec.setdefault("perk_anonymous", False)
     rec.setdefault("perk_off_enabled", False)
     rec.setdefault("perk_off_start", 0)
     rec.setdefault("perk_off_end", 0)
@@ -2443,16 +2473,26 @@ def add_eggs(discord_id: str, amount: int, kind: str = "fresh", *, skip_status_m
         gid = pond_status_state.get("holder_guild_id")
         if gid and is_nest_enabled(str(gid)):
             st = get_nest_state(str(gid))
-            st["pool_total"] = int(st.get("pool_total") or NEST_BASELINE) + amount
-            entries = st.setdefault("entries", {})
-            entries[discord_id] = int(entries.get(discord_id) or 0) + amount
-            if is_pond_perk("mirror", discord_id) and random.random() < 0.5:
-                pond_status_state["mirror_pending"] = {
-                    "amount": amount,
-                    "from_id": discord_id,
-                }
-            return
-        # Nest offline → fall through and put eggs in inventory normally
+            if not is_nest_last_winner(st, discord_id):
+                entries = st.setdefault("entries", {})
+                current = int(entries.get(discord_id) or 0)
+                is_new = current == 0
+                cap = nest_individual_cap(st, including_new=is_new)
+                room = max(0, cap - current)
+                put = min(amount, room)
+                if put > 0:
+                    st["pool_total"] = int(st.get("pool_total") or NEST_BASELINE) + put
+                    entries[discord_id] = current + put
+                    amount -= put
+                    if is_pond_perk("mirror", discord_id) and random.random() < 0.5:
+                        pond_status_state["mirror_pending"] = {
+                            "amount": put,
+                            "from_id": discord_id,
+                        }
+                if amount <= 0:
+                    return
+                # Cap/block leftover falls through to inventory
+        # Nest offline / blocked / over cap → fall through and put eggs in inventory normally
 
     rec = get_user_record(discord_id)
     if kind == "rotten":
@@ -3823,14 +3863,14 @@ class EggDropView(discord.ui.View):
         if self.egg_count == 1:
             result = resolve_hatch(discord_id, egg_kind=self.effective_kind())
             if result is None:
-                await save_duck_state()
+                schedule_debounced_save()
                 self.stop()
                 return await self._finish_drop_message(
                     interaction,
                     content="The pool is empty right now — nothing to hatch. Sorry, egg's gone!",
                 )
             grant_rewind_from_hatch(discord_id, 1)
-            await save_duck_state()
+            schedule_debounced_save()
             self.stop()
             if result["duplicate"]:
                 text = f"{result['emoji']} {interaction.user.mention} hatched **{result['title']}** — already owned, duplicate!"
@@ -3864,7 +3904,7 @@ class EggDropView(discord.ui.View):
                 error_eggs_got += 1
         if results:
             grant_rewind_from_hatch(discord_id, len(results))
-        await save_duck_state()
+        schedule_debounced_save()
         self.stop()
         if not results:
             return await self._finish_drop_message(
@@ -3900,7 +3940,7 @@ class EggDropView(discord.ui.View):
         rec = get_user_record(discord_id)
         add_eggs(discord_id, self.egg_count, kind=self.effective_kind())
         yb_add_earned(discord_id, self.egg_count)
-        await save_duck_state()
+        schedule_debounced_save()
         self.stop()
         egg_word = "egg" if self.egg_count == 1 else "eggs"
         bag = "Inventory"
@@ -3947,12 +3987,16 @@ class EggDropView(discord.ui.View):
                 )
             penalized.add(interaction.user.id)
             add_eggs(thrower, 1, kind="rotten")
-            await save_duck_state()
-            return await interaction.response.send_message(
-                "Throwing a snowball at a team mate is not cool! "
-                "You deserve a rotten egg 🦠",
-                ephemeral=True,
-            )
+            schedule_debounced_save()
+            try:
+                await interaction.response.send_message(
+                    "Throwing a snowball at a team mate is not cool! "
+                    "You deserve a rotten egg 🦠",
+                    ephemeral=True,
+                )
+            except (discord.NotFound, discord.HTTPException):
+                pass
+            return
         p = winter_player(thrower)
         mid = self.message.id if self.message else 0
         hit = list(p.get("snowballed_drops") or [])
@@ -3961,7 +4005,10 @@ class EggDropView(discord.ui.View):
                 "You already snowballed this drop!", ephemeral=True
             )
 
-        await interaction.response.defer(ephemeral=True)
+        try:
+            await interaction.response.defer(ephemeral=True)
+        except (discord.NotFound, discord.HTTPException):
+            return
         if mid:
             hit.append(mid)
             p["snowballed_drops"] = hit[-80:]
@@ -3986,7 +4033,7 @@ class EggDropView(discord.ui.View):
             add_eggs(thrower, WINTER_SNOWBALL_FAIL_EGGS, kind="fresh")
             gift_line = f"\n🪺 **{WINTER_SNOWBALL_FAIL_EGGS}** fresh eggs from the snowball!"
 
-        await save_duck_state()
+        schedule_debounced_save()
         sn = int(winter_state.get("score_nice") or 0)
         sa = int(winter_state.get("score_naughty") or 0)
         team_emoji = "🟢" if team == "nice" else "🔴"
@@ -5484,6 +5531,8 @@ def build_perks_embed(discord_id: str) -> discord.Embed:
     # Only show while the member is inside their quiet window (not merely configured)
     if user_in_perk_off_hours(rec, now):
         lines.append("-# ⚠️ Off-hours currently enabled")
+    if rec.get("perk_anonymous"):
+        lines.append("-# 🎭 Anonymous status enabled")
     lines += [
         "## Common",
         "**`❤️` Charm**",
@@ -5647,6 +5696,22 @@ class PerksMenuView(discord.ui.View):
         )
         await interaction.followup.send("☀️ Off-hours cleared — you can be selected any hour.", ephemeral=True)
 
+    @discord.ui.button(label="Anonymous", style=discord.ButtonStyle.secondary, emoji="🎭", row=1)
+    async def toggle_anonymous(self, interaction: discord.Interaction, button: discord.ui.Button):
+        rec = get_user_record(str(self.owner_id))
+        rec["perk_anonymous"] = not bool(rec.get("perk_anonymous"))
+        await save_duck_state()
+        on = rec["perk_anonymous"]
+        await interaction.response.edit_message(
+            embed=build_perks_embed(str(self.owner_id)),
+            view=self,
+        )
+        await interaction.followup.send(
+            f"🎭 Anonymous status is now **{'ON' if on else 'OFF'}**."
+            + (" When selected, status shows the perk name only." if on else " Status will show your display name."),
+            ephemeral=True,
+        )
+
 
 class DuckGivingToggleView(discord.ui.View):
     def __init__(self):
@@ -5771,6 +5836,35 @@ class NestConfirmView(discord.ui.View):
             return
 
         state = get_nest_state(guild_id)
+        if is_nest_last_winner(state, discord_id):
+            # Refund what we just spent
+            add_eggs(discord_id, self.amount, kind="fresh", skip_status_mods=True)
+            try:
+                await interaction.edit_original_response(
+                    content="Relax winner! Take this week off to give another pond member a chance.",
+                    view=None,
+                )
+            except (discord.NotFound, discord.HTTPException):
+                pass
+            return
+
+        current = int((state.get("entries") or {}).get(discord_id) or 0)
+        is_new = current == 0
+        cap = nest_individual_cap(state, including_new=is_new)
+        if current + self.amount > cap:
+            add_eggs(discord_id, self.amount, kind="fresh", skip_status_mods=True)
+            try:
+                await interaction.edit_original_response(
+                    content=(
+                        f"Nest cap is **{cap}** eggs each right now. "
+                        f"You already have **{current}** — donation cancelled."
+                    ),
+                    view=None,
+                )
+            except (discord.NotFound, discord.HTTPException):
+                pass
+            return
+
         state["pool_total"] += self.amount * 2
         state["entries"][discord_id] = state["entries"].get(discord_id, 0) + self.amount
         await save_duck_state()
@@ -7252,85 +7346,89 @@ class EditorView(discord.ui.View):
 
     async def on_select(self, interaction: discord.Interaction):
         choice = interaction.data["values"][0]
-        if choice == "add":
-            await interaction.response.send_modal(DuckAddModal())
-        elif choice == "edit":
-            await interaction.response.send_modal(DuckEditModal())
-        elif choice == "remove":
-            await interaction.response.send_modal(DuckRemoveModal())
-        elif choice == "toggle_active":
-            await interaction.response.send_modal(DuckToggleActiveModal())
-        elif choice == "series":
-            await interaction.response.send_message(
-                "**📚 Series**\n"
-                "• **Manage ducks** — add/remove ducks in a series\n"
-                "• **Hide** — toggle whether a series shows in `/archive`",
-                view=SeriesHubView(),
-                ephemeral=True,
-            )
-        elif choice == "clear_pool":
-            await interaction.response.send_message(
-                "Deactivate every currently active duck? They stay in the index, just leave the earnable pool.",
-                view=ConfirmClearPoolView(interaction.user.id),
-                ephemeral=True,
-            )
-        elif choice == "toggles":
-            gid = str(interaction.guild.id)
-            await interaction.response.send_message(
-                embed=build_system_toggles_embed(gid),
-                view=SystemTogglesView(gid),
-                ephemeral=True,
-            )
-        elif choice == "egg_emojis":
-            await interaction.response.send_modal(EggEmojiModal())
-        elif choice == "toggle_give":
-            guild_id = str(interaction.guild.id)
-            on = duck_config.get(guild_id, {}).get("duck_giving_enabled", False)
-            await interaction.response.send_message(
-                f"**Duck giving** is currently **{'ON' if on else 'OFF'}**.\n"
-                "When on, `/gift` can send **ducks** (odds follow today's weather fortune; "
-                "fail = runs away). Eggs always work via `/gift`.\n"
+        try:
+            if choice == "add":
+                await interaction.response.send_modal(DuckAddModal())
+            elif choice == "edit":
+                await interaction.response.send_modal(DuckEditModal())
+            elif choice == "remove":
+                await interaction.response.send_modal(DuckRemoveModal())
+            elif choice == "toggle_active":
+                await interaction.response.send_modal(DuckToggleActiveModal())
+            elif choice == "series":
+                await interaction.response.send_message(
+                    "**📚 Series**\n"
+                    "• **Manage ducks** — add/remove ducks in a series\n"
+                    "• **Hide** — toggle whether a series shows in `/archive`",
+                    view=SeriesHubView(),
+                    ephemeral=True,
+                )
+            elif choice == "clear_pool":
+                await interaction.response.send_message(
+                    "Deactivate every currently active duck? They stay in the index, just leave the earnable pool.",
+                    view=ConfirmClearPoolView(interaction.user.id),
+                    ephemeral=True,
+                )
+            elif choice == "toggles":
+                gid = str(interaction.guild.id)
+                await interaction.response.send_message(
+                    embed=build_system_toggles_embed(gid),
+                    view=SystemTogglesView(gid),
+                    ephemeral=True,
+                )
+            elif choice == "egg_emojis":
+                await interaction.response.send_modal(EggEmojiModal())
+            elif choice == "toggle_give":
+                guild_id = str(interaction.guild.id)
+                on = duck_config.get(guild_id, {}).get("duck_giving_enabled", False)
+                await interaction.response.send_message(
+                    f"**Duck giving** is currently **{'ON' if on else 'OFF'}**.\n"
+                    "When on, `/gift` can send **ducks** (odds follow today's weather fortune; "
+                    "fail = runs away). Eggs always work via `/gift`.\n"
                 "Cannot gift a duck the target already owns.",
                 view=DuckGivingToggleView(),
                 ephemeral=True,
             )
-        elif choice == "channels":
-            guild_id = str(interaction.guild.id)
-            cfg = duck_config.get(guild_id, {})
-            air_on = cfg.get("air_drops_enabled", True)
-            air_ch = cfg.get("air_drop_channel_id")
-            air_line = f"Air drops: **{'ON' if air_on else 'OFF'}**"
-            if air_ch:
-                air_line += f" in <#{air_ch}>"
-            await interaction.response.send_message(
-                f"**📡 Channel Setter**\n{air_line}\n"
-                "Pick what to configure.\n"
-                "-# On/off for air drops is under **Toggles**.",
-                view=ChannelSetterView(interaction.guild),
-                ephemeral=True,
-            )
-        elif choice == "egg_blocked_channels":
-            guild_id = str(interaction.guild.id)
-            current = _blocked_egg_channel_ids(guild_id)
-            current_txt = _format_blocked_egg_channels(interaction.guild, current)
-            await interaction.response.send_message(
-                "**Block egg-drop channels**\n"
-                f"Currently blocked: {current_txt}\n\n"
-                "• Use the menu to set a **new** block list (replaces the old one).\n"
-                "• Use **Clear All Blocks** to unblock every channel.\n"
-                "-# Does not affect karma reactions in those channels.",
-                view=EggBlockedChannelSelectView(interaction.guild),
-                ephemeral=True,
-            )
-        elif choice == "redeem_code":
-            await interaction.response.send_modal(RedeemCodeModal())
-        elif choice == "nest_prize_duck":
-            await interaction.response.send_modal(NestPrizeDuckModal())
-        elif choice == "role_rewards":
-            embed = build_role_rewards_embed(interaction.guild)
-            await interaction.response.send_message(
-                embed=embed, view=RoleRewardsAdminView(), ephemeral=True
-            )
+            elif choice == "channels":
+                guild_id = str(interaction.guild.id)
+                cfg = duck_config.get(guild_id, {})
+                air_on = cfg.get("air_drops_enabled", True)
+                air_ch = cfg.get("air_drop_channel_id")
+                air_line = f"Air drops: **{'ON' if air_on else 'OFF'}**"
+                if air_ch:
+                    air_line += f" in <#{air_ch}>"
+                await interaction.response.send_message(
+                    f"**📡 Channel Setter**\n{air_line}\n"
+                    "Pick what to configure.\n"
+                    "-# On/off for air drops is under **Toggles**.",
+                    view=ChannelSetterView(interaction.guild),
+                    ephemeral=True,
+                )
+            elif choice == "egg_blocked_channels":
+                guild_id = str(interaction.guild.id)
+                current = _blocked_egg_channel_ids(guild_id)
+                current_txt = _format_blocked_egg_channels(interaction.guild, current)
+                await interaction.response.send_message(
+                    "**Block egg-drop channels**\n"
+                    f"Currently blocked: {current_txt}\n\n"
+                    "• Use the menu to set a **new** block list (replaces the old one).\n"
+                    "• Use **Clear All Blocks** to unblock every channel.\n"
+                    "-# Does not affect karma reactions in those channels.",
+                    view=EggBlockedChannelSelectView(interaction.guild),
+                    ephemeral=True,
+                )
+            elif choice == "redeem_code":
+                await interaction.response.send_modal(RedeemCodeModal())
+            elif choice == "nest_prize_duck":
+                await interaction.response.send_modal(NestPrizeDuckModal())
+            elif choice == "role_rewards":
+                embed = build_role_rewards_embed(interaction.guild)
+                await interaction.response.send_message(
+                    embed=embed, view=RoleRewardsAdminView(), ephemeral=True
+                )
+        except (discord.NotFound, discord.HTTPException) as e:
+            # Interaction expired before we could ack (bot under load) — don't crash the log
+            print(f"[duck_system] editor select expired: {e}")
 
 
 ###############################################
@@ -9300,6 +9398,7 @@ class DuckCog(commands.Cog):
         prize_duck_id = duck_config.get(guild_id_str, {}).get("nest_prize_duck_id")
 
         if winner_id:
+            state["last_winner_id"] = str(winner_id)
             winner_rec = get_user_record(winner_id)
             add_eggs(winner_id, pool_total, kind="fresh")
             # Nest prize eggs cannot be donated back into the nest
@@ -9360,6 +9459,24 @@ class DuckCog(commands.Cog):
         rec = get_user_record(discord_id)
         free = donatable_egg_count(discord_id)
         locked = rec.get("nest_locked", 0)
+
+        state = get_nest_state(str(interaction.guild.id))
+        if is_nest_last_winner(state, discord_id):
+            return await interaction.response.send_message(
+                "Relax winner! Take this week off to give another pond member a chance.",
+                ephemeral=True,
+            )
+
+        current = int((state.get("entries") or {}).get(discord_id) or 0)
+        is_new = current == 0
+        cap = nest_individual_cap(state, including_new=is_new)
+        if current + amount > cap:
+            return await interaction.response.send_message(
+                f"Nest cap is **{cap}** eggs each right now "
+                f"({nest_participant_count(state) + (1 if is_new else 0)} member(s) in). "
+                f"You already have **{current}** — you can add **{max(0, cap - current)}** more.",
+                ephemeral=True,
+            )
 
         if free < amount:
             msg = f"You only have **{free}** egg(s) available to donate — you can't donate {amount}."
