@@ -9839,9 +9839,10 @@ class DuckCog(commands.Cog):
             nest = get_nest_state(guild_id)
             description += f"> -# 🪺 Nest: {nest['pool_total']}\n"
 
-            my_entries = nest["entries"].get(discord_id, 0)
+            my_entries = int(nest["entries"].get(discord_id, 0) or 0)
+            cap = nest_individual_cap(nest)
+            description += f"> -# 🎟️ Entries: {my_entries}/{cap}\n"
             if my_entries > 0:
-                description += f"> -# 🎟️ Entries: {my_entries}\n"
                 description += f"> -# 🗓️ Deadline: {format_nest_countdown()}\n"
 
         user = interaction.user
