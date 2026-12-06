@@ -467,6 +467,8 @@ full_moon_purge_state: dict = {
 # ---------------------------------------------------------------------------
 WINTER_SNOWBALL_EGG_CHANCE = 0.03  # 3% winter egg; else 5 fresh
 WINTER_SNOWBALL_FAIL_EGGS = 5
+WINTER_SNOWBALL_MISS_CHANCE = 0.10  # throw fails — no points, no eggs
+WINTER_NEUTRAL_JOIN_HITS = 8  # neutral drop owner auto-joins the team that hit them this many times
 WINTER_DUPE_CONVERT_EGGS = 5
 WINTER_MIN_SNOWBALLS_FOR_PAYOUT = 15
 WINTER_COMMON_WEIGHT = 99.0
@@ -553,6 +555,7 @@ def winter_reset_battle_stats() -> None:
     winter_state["pot_naughty"] = 0
     winter_state["egg_pot"] = 0
     winter_state["players"] = {}
+    winter_state["neutral_hits"] = {}
 
 
 def winter_count_teams() -> tuple[int, int]:
@@ -590,6 +593,73 @@ def winter_ensure_player(uid: str, team: str) -> dict:
     else:
         players[uid]["team"] = team
     return players[uid]
+
+
+def winter_note_neutral_hit(owner_id: str, team: str) -> int:
+    """Count a team hit on a neutral drop owner. Returns the new count for that team."""
+    hits = winter_state.setdefault("neutral_hits", {})
+    rec = hits.setdefault(str(owner_id), {"nice": 0, "naughty": 0})
+    rec[team] = int(rec.get(team) or 0) + 1
+    return rec[team]
+
+
+def winter_clear_neutral_hits(owner_id: str) -> None:
+    hits = winter_state.get("neutral_hits") or {}
+    hits.pop(str(owner_id), None)
+
+
+async def winter_force_join(guild: discord.Guild, user_id: str, team: str) -> str:
+    """Assign a team (role + join duck). Used by /santa and the 8-hit auto-join."""
+    uid = str(user_id)
+    winter_ensure_player(uid, team)
+    winter_clear_neutral_hits(uid)
+    member = guild.get_member(int(uid))
+    if member is not None:
+        role_id = winter_state.get("nice_role_id" if team == "nice" else "naughty_role_id")
+        if role_id:
+            role = guild.get_role(int(role_id))
+            if role is not None:
+                try:
+                    await member.add_roles(role, reason="Winter team join")
+                except Exception as e:
+                    print(f"[winter] role assign failed for {uid}: {e}")
+    duck_line = ""
+    sid = winter_state.get("nice_duck_id" if team == "nice" else "naughty_duck_id")
+    if not sid:
+        sid = winter_state.get("santa_duck_id")
+    if sid and sid in duck_index:
+        rec = get_user_record(uid)
+        duck_index[sid]["no_gift"] = True
+        d = duck_index[sid]
+        if sid not in rec.get("collection", []):
+            rec.setdefault("collection", []).append(sid)
+            duck_line = f" {d['emoji']} **{d['title']}** joined your collection."
+        else:
+            duck_line = f" {d['emoji']} **{d['title']}** — already owned."
+    emoji = "🟢" if team == "nice" else "🔴"
+    return f"{emoji} Joined **{team.title()}**!{duck_line}"
+
+
+def roll_snowball_reward() -> tuple[str, int]:
+    """Successful snowball egg reward. ('frozen', 1) or ('fresh', 5)."""
+    if random.random() < WINTER_SNOWBALL_EGG_CHANCE:
+        return "frozen", 1
+    return "fresh", WINTER_SNOWBALL_FAIL_EGGS
+
+
+def grant_snowball_reward(uid: str, *, subject: str = "You") -> str:
+    """Grant the throw reward and return the flavor line."""
+    kind, amt = roll_snowball_reward()
+    add_eggs(uid, amt, kind=kind)
+    if kind == "frozen":
+        p = winter_player(uid)
+        if p is not None:
+            p["gifts"] = int(p.get("gifts") or 0) + 1
+        return (
+            f"\n{egg_emoji('frozen')} {subject} found a **frozen egg**! "
+            f"Hatch it with `/hatch` → **Frozen**."
+        )
+    return f"\n🪺 **{amt}** fresh eggs from the snowball!"
 
 
 def get_winter_ducks() -> list[str]:
@@ -752,7 +822,8 @@ POND_PERKS = {
     "rewinder": ("⏪", "Rewinder", "uncommon"),
     "infected": ("🧪", "Infected", "uncommon"),
     "rotten_luck": ("🤢", "Rotten Luck", "uncommon"),
-    "yellow_snow": ("🟡", "Yellow Snowball", "uncommon"),
+    "yellow_snow": ("🟡", "Ken's Snowball", "uncommon"),
+    "fort": ("🏰", "Fort", "uncommon"),
     "thief": ("🥷", "Thief", "rare"),
     "phantom": ("👻", "Phantom", "rare"),
     "magnetic": ("🧲", "Magnetic", "rare"),
@@ -771,7 +842,7 @@ POND_TIER_WEIGHTS = [
 # Within common: chance to be Nobody vs a real common perk
 POND_COMMON_NOBODY_WEIGHT = 55  # % of common rolls that are nobody
 POND_COMMON_PERK_IDS = ["charm", "blessed", "santa", "slippery", "mirror"]
-POND_UNCOMMON_PERK_IDS = ["lucky", "rewinder", "infected", "rotten_luck", "yellow_snow"]
+POND_UNCOMMON_PERK_IDS = ["lucky", "rewinder", "infected", "rotten_luck", "yellow_snow", "fort"]
 POND_RARE_PERK_IDS = ["thief", "phantom", "magnetic", "fragile", "hauler", "sunshine", "rage"]
 
 # Lucky hatcher: no common rolls — mass moved into higher tiers
@@ -2059,7 +2130,7 @@ def roll_pond_status_selection() -> tuple[str | None, str | None, str]:
     for pid in candidates:
         if pid == "thief" and is_purge_mode():
             continue
-        if pid == "yellow_snow" and not is_winter_event():
+        if pid in ("yellow_snow", "fort") and not is_winter_event():
             continue
         filtered.append(pid)
     if not filtered:
@@ -2165,7 +2236,7 @@ YELLOW_SNOW_MAX_SHOTS = 10
 
 
 def yellow_snow_points(discord_id: str) -> int:
-    """Team points for one snowball. Yellow Snowball = 2 pts for the first 10 shots this hour."""
+    """Team points for one snowball. Ken's Snowball = 2 pts for the first 10 shots this hour."""
     if not is_pond_perk("yellow_snow", discord_id):
         return 1
     used = int(pond_status_state.get("yellow_snow_shots") or 0)
@@ -3307,7 +3378,7 @@ def group_by_rarity(duck_ids):
 
 
 COLLECTION_PAGE_SIZE = 60
-MAX_FAVORITES = 60
+MAX_FAVORITES = 100
 
 RARITY_SUMMARY_ICONS = {
     "common": "🟢",
@@ -3706,7 +3777,21 @@ class AirDropSnowballView(discord.ui.View):
             )
 
         await interaction.response.defer(ephemeral=True)
-        # Team point — Yellow Snowball doubles the first 10 shots this hour
+        # 10% miss — throw happens, nothing is awarded
+        if random.random() < WINTER_SNOWBALL_MISS_CHANCE:
+            p = winter_player(uid)
+            if p is not None:
+                p["snowballs"] = int(p.get("snowballs") or 0) + 1
+            schedule_debounced_save()
+            try:
+                await interaction.followup.send(
+                    "💨 Your snowball missed. Nothing awarded.",
+                    ephemeral=True,
+                )
+            except Exception:
+                pass
+            return
+        # Team point — Ken's Snowball doubles the first 10 shots this hour
         pts = yellow_snow_points(uid)
         if team == "nice":
             winter_state["score_nice"] = int(winter_state.get("score_nice") or 0) + pts
@@ -4013,6 +4098,42 @@ class EggDropView(discord.ui.View):
             hit.append(mid)
             p["snowballed_drops"] = hit[-80:]
         p["snowballs"] = int(p.get("snowballs") or 0) + 1
+
+        # 10% miss — throw is spent, no points, no eggs
+        if random.random() < WINTER_SNOWBALL_MISS_CHANCE:
+            schedule_debounced_save()
+            try:
+                await interaction.followup.send(
+                    "💨 Your snowball missed. Nothing awarded.",
+                    ephemeral=True,
+                )
+            except Exception:
+                pass
+            return
+
+        # Fort on the drop owner: bounce — thrower gets nothing, owner takes the egg reward
+        if is_pond_perk("fort", str(self.owner_id)):
+            reward_line = grant_snowball_reward(str(self.owner_id), subject="They")
+            schedule_debounced_save()
+            try:
+                await interaction.followup.send(
+                    "🏰 **Fort!** Your snowball bounced off and hit you.\n"
+                    f"They took the reward.{reward_line}",
+                    ephemeral=True,
+                )
+            except Exception:
+                pass
+            return
+
+        # Neutral owner: count the hit; 8 from one team auto-joins them
+        join_line = ""
+        if not owner_team and interaction.guild is not None:
+            n = winter_note_neutral_hit(str(self.owner_id), team)
+            if n >= WINTER_NEUTRAL_JOIN_HITS:
+                join_line = "\n" + await winter_force_join(
+                    interaction.guild, str(self.owner_id), team
+                )
+
         pts = yellow_snow_points(thrower)
         if team == "nice":
             winter_state["score_nice"] = int(winter_state.get("score_nice") or 0) + pts
@@ -4021,17 +4142,7 @@ class EggDropView(discord.ui.View):
             winter_state["score_naughty"] = int(winter_state.get("score_naughty") or 0) + pts
             winter_state["pot_naughty"] = int(winter_state.get("pot_naughty") or 0) + pts
 
-        gift_line = ""
-        if random.random() < WINTER_SNOWBALL_EGG_CHANCE:
-            add_eggs(thrower, 1, kind="frozen")
-            p["gifts"] = int(p.get("gifts") or 0) + 1  # frozen eggs found
-            gift_line = (
-                f"\n{egg_emoji('frozen')} You found a **frozen egg**! "
-                f"Hatch it with `/hatch` → **Frozen**."
-            )
-        else:
-            add_eggs(thrower, WINTER_SNOWBALL_FAIL_EGGS, kind="fresh")
-            gift_line = f"\n🪺 **{WINTER_SNOWBALL_FAIL_EGGS}** fresh eggs from the snowball!"
+        gift_line = grant_snowball_reward(thrower)
 
         schedule_debounced_save()
         sn = int(winter_state.get("score_nice") or 0)
@@ -4042,7 +4153,7 @@ class EggDropView(discord.ui.View):
             f"{team_emoji} **+{pts}**{yellow} for **{team.title()}**! "
             f"Score 🟢 {winter_pad3(sn)} | {winter_pad3(sa)} 🔴"
             f"\n-# Your snowballs: **{p['snowballs']}**"
-            f"{gift_line}",
+            f"{gift_line}{join_line}",
             ephemeral=True,
         )
 
@@ -5554,8 +5665,10 @@ def build_perks_embed(discord_id: str) -> discord.Embed:
         "-# React 🧪 on unclaimed drops to rot them — you gain that many fresh eggs",
         "**`🤢` Rotten Luck**",
         "-# Your ground drops are rotten",
-        "**`🟡` Yellow Snowball**",
+        "**`🟡` Ken's Snowball**",
         "-# Winter only · 2 points per snowball (first 10 shots this hour)",
+        "**`🏰` Fort**",
+        "-# Winter only · snowballs thrown at you bounce — you take the egg reward",
         "## Rare",
         "**`🥷` Thief**",
         "-# React 🥷 to steal drops (50/50 | off on Purge)",
@@ -7431,6 +7544,138 @@ class EditorView(discord.ui.View):
             print(f"[duck_system] editor select expired: {e}")
 
 
+class FavEditModal(discord.ui.Modal, title="Edit Favorites"):
+    """Toggle and reorder favorites. Typed order becomes the display order."""
+
+    duck_titles = discord.ui.TextInput(
+        label="Duck Title(s)",
+        style=discord.TextStyle.paragraph,
+        required=True,
+        placeholder="One per line or comma-separated\nType a favorite again to remove it\nOrder typed = display order",
+        max_length=2000,
+    )
+
+    def __init__(self, user_id: int):
+        super().__init__()
+        self.user_id = user_id
+
+    async def on_submit(self, interaction: discord.Interaction):
+        raw = str(self.duck_titles)
+        titles = [t.strip() for line in raw.split("\n") for t in line.split(",")]
+        titles = [t for t in titles if t]
+        if not titles:
+            return await interaction.response.send_message(
+                "Type at least one duck title.", ephemeral=True
+            )
+
+        rec = get_user_record(str(self.user_id))
+        owned = set(rec.get("collection") or [])
+        favorites = list(rec.get("favorites") or [])
+        added, removed, missing, capped = [], [], [], []
+        for title in titles:
+            duck_id = slugify(title)
+            if duck_id not in owned or duck_id not in duck_index:
+                missing.append(title)
+                continue
+            duck = duck_index[duck_id]
+            label = f"{duck['emoji']} {duck['title']}"
+            if duck_id in favorites:
+                favorites.remove(duck_id)
+                removed.append(label)
+            else:
+                if len(favorites) >= MAX_FAVORITES:
+                    capped.append(label)
+                    continue
+                favorites.append(duck_id)
+                added.append(label)
+
+        # Typed order first (only ones still favorited), then unmentioned leftovers
+        still = set(favorites)
+        ordered: list[str] = []
+        seen: set[str] = set()
+        for title in titles:
+            duck_id = slugify(title)
+            if duck_id in still and duck_id not in seen:
+                ordered.append(duck_id)
+                seen.add(duck_id)
+        for duck_id in favorites:
+            if duck_id not in seen:
+                ordered.append(duck_id)
+                seen.add(duck_id)
+        rec["favorites"] = ordered
+        await save_duck_state()
+
+        lines = []
+        if added:
+            lines.append("✅ Added: " + ", ".join(added))
+        if removed:
+            lines.append("💔 Removed: " + ", ".join(removed))
+        if capped:
+            lines.append(f"⚠️ Cap ({MAX_FAVORITES}): " + ", ".join(capped))
+        if missing:
+            lines.append("⚠️ Not owned: " + ", ".join(missing))
+        color = (
+            interaction.user.color
+            if isinstance(interaction.user, discord.Member) and interaction.user.color.value
+            else discord.Color.blurple()
+        )
+        await interaction.response.edit_message(
+            embed=build_fav_embed(str(self.user_id), interaction.user.display_name, color),
+            view=FavMenuView(self.user_id),
+        )
+        await interaction.followup.send("\n".join(lines) or "Nothing changed.", ephemeral=True)
+
+
+def build_fav_embed(discord_id: str, display_name: str, color: discord.Color) -> discord.Embed:
+    rec = get_user_record(discord_id)
+    owned = rec.get("collection") or []
+    favs = [d for d in (rec.get("favorites") or []) if d in owned and d in duck_index][:MAX_FAVORITES]
+    parts = [f"**Favorite ({len(favs)}/{MAX_FAVORITES})**"]
+    if favs:
+        parts.append(format_flat_row(favs))
+    else:
+        parts.append("-# No favorites yet")
+    parts.append("")
+    parts.append("-# **Edit** to add, remove, or reorder · **Clear** wipes all")
+    emb = discord.Embed(description="\n".join(parts), color=color)
+    emb.set_footer(text=display_name)
+    return emb
+
+
+class FavMenuView(discord.ui.View):
+    """Favorites menu under /fav — edit order/toggles, or clear all."""
+
+    def __init__(self, owner_id: int):
+        super().__init__(timeout=180)
+        self.owner_id = owner_id
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message("This menu is only for you.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="Edit", style=discord.ButtonStyle.primary, emoji="✏️")
+    async def edit(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(FavEditModal(self.owner_id))
+
+    @discord.ui.button(label="Clear", style=discord.ButtonStyle.danger, emoji="🧹")
+    async def clear(self, interaction: discord.Interaction, button: discord.ui.Button):
+        rec = get_user_record(str(self.owner_id))
+        rec["favorites"] = []
+        await save_duck_state()
+        color = (
+            interaction.user.color
+            if isinstance(interaction.user, discord.Member) and interaction.user.color.value
+            else discord.Color.blurple()
+        )
+        await interaction.response.edit_message(
+            embed=build_fav_embed(str(self.owner_id), interaction.user.display_name, color),
+            view=self,
+        )
+        await interaction.followup.send("🧹 Cleared all favorites.", ephemeral=True)
+
+
 ###############################################
 #                   COG                      #
 ###############################################
@@ -7961,50 +8206,14 @@ class DuckCog(commands.Cog):
                 ephemeral=True,
             )
         team = winter_pick_balanced_team()
-        winter_ensure_player(uid, team)
-        # Roles
-        member = interaction.user
-        if isinstance(member, discord.Member):
-            nice_id = winter_state.get("nice_role_id")
-            naughty_id = winter_state.get("naughty_role_id")
-            try:
-                if team == "nice" and nice_id:
-                    role = interaction.guild.get_role(int(nice_id))
-                    if role:
-                        await member.add_roles(role, reason="Winter /santa")
-                if team == "naughty" and naughty_id:
-                    role = interaction.guild.get_role(int(naughty_id))
-                    if role:
-                        await member.add_roles(role, reason="Winter /santa")
-            except Exception as e:
-                print(f"[winter] role assign failed: {e}")
-        # Team join duck (no gift while event on) — not part of winter pool / elves
-        duck_line = ""
-        sid = winter_state.get("nice_duck_id" if team == "nice" else "naughty_duck_id")
-        if not sid:
-            sid = winter_state.get("santa_duck_id")  # legacy fallback
-        if sid and sid in duck_index:
-            rec = get_user_record(uid)
-            duck_index[sid]["no_gift"] = True
-            if sid not in rec.get("collection", []):
-                rec.setdefault("collection", []).append(sid)
-                d = duck_index[sid]
-                duck_line = (
-                    f"\n{d['emoji']} **{d['title']}** joined your collection "
-                    f"(cannot be gifted during the event)."
-                )
-            else:
-                d = duck_index[sid]
-                duck_line = f"\n{d['emoji']} **{d['title']}** — already owned."
+        join_line = await winter_force_join(interaction.guild, uid, team)
         await save_duck_state()
-        emoji = "🟢" if team == "nice" else "🔴"
         color = WINTER_COLOR_NICE if team == "nice" else WINTER_COLOR_NAUGHTY
         emb = discord.Embed(
             description=(
-                f"# {emoji} Team {team.title()}\n"
+                f"# {join_line}\n"
                 f"Welcome to the snowball fight! Throw ⚪️ on other members' drops.\n"
                 f"-# Use `/snowstorm` for live scores."
-                f"{duck_line}"
             ),
             color=color,
         )
@@ -9744,43 +9953,18 @@ class DuckCog(commands.Cog):
         view = CollectionBrowserView(target.id, target.display_name, role_color)
         await interaction.response.send_message(embed=view.build_embed(), view=view)
 
-    @app_commands.command(name="fav", description="Favorite or unfavorite a duck from your collection.")
-    @app_commands.describe(duck="Start typing — only ducks you own will show up")
-    @app_commands.autocomplete(duck=fav_duck_autocomplete)
-    async def fav_cmd(self, interaction: discord.Interaction, duck: str):
+    @app_commands.command(name="fav", description="View and edit your favorite ducks.")
+    async def fav_cmd(self, interaction: discord.Interaction):
         discord_id = str(interaction.user.id)
-        rec = get_user_record(discord_id)
-
-        duck_id = slugify(duck)
-        if duck_id not in rec.get("collection", []):
-            return await interaction.response.send_message(
-                f"You don't own a duck matching **{duck}** — pick one of the suggestions as you type.",
-                ephemeral=True,
-            )
-
-        duck_info = duck_index.get(duck_id)
-        duck_title = duck_info["title"] if duck_info else duck
-        duck_emoji = duck_info["emoji"] if duck_info else "🦆"
-
-        favorites = rec.setdefault("favorites", [])
-        if duck_id in favorites:
-            favorites.remove(duck_id)
-            await save_duck_state()
-            return await interaction.response.send_message(
-                f"💔 Removed {duck_emoji} **{duck_title}** from your favorites.", ephemeral=True
-            )
-
-        if len(favorites) >= MAX_FAVORITES:
-            return await interaction.response.send_message(
-                "Oops, there are too many ducks in this pond. You will have to remove some "
-                "from your favorites in order to make room.",
-                ephemeral=True,
-            )
-
-        favorites.append(duck_id)
-        await save_duck_state()
+        color = (
+            interaction.user.color
+            if isinstance(interaction.user, discord.Member) and interaction.user.color.value
+            else discord.Color.blurple()
+        )
         await interaction.response.send_message(
-            f"⭐ Added {duck_emoji} **{duck_title}** to your favorites.", ephemeral=True
+            embed=build_fav_embed(discord_id, interaction.user.display_name, color),
+            view=FavMenuView(interaction.user.id),
+            ephemeral=True,
         )
 
     @app_commands.command(
