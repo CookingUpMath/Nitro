@@ -331,8 +331,11 @@ def weekly_kills_for(info: dict) -> int:
 _startup_done = False
 
 
-@bot.event
-async def on_interaction(interaction: discord.Interaction):
+# Use listen, not @bot.event — overriding on_interaction replaces Bot's
+# default handler that routes slash commands to the tree. That made every
+# command hit "The application did not respond" with command=None in the log.
+@bot.listen('on_interaction')
+async def log_interaction(interaction: discord.Interaction):
     cmd_name = getattr(interaction.command, "name", None)
     print(f"[interaction] received — command={cmd_name}, user={interaction.user}, type={interaction.type}")
 
