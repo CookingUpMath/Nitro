@@ -468,7 +468,7 @@ full_moon_purge_state: dict = {
 WINTER_SNOWBALL_EGG_CHANCE = 0.03  # 3% winter egg; else 5 fresh
 WINTER_SNOWBALL_FAIL_EGGS = 5
 WINTER_SNOWBALL_MISS_CHANCE = 0.10  # throw fails — no points, no eggs
-WINTER_NEUTRAL_JOIN_HITS = 8  # neutral drop owner auto-joins the team that hit them this many times
+WINTER_CATCHUP_GAP = 25  # trailing by this much → 2 pts per snowball (3 with Ken's)
 WINTER_DUPE_CONVERT_EGGS = 5
 WINTER_MIN_SNOWBALLS_FOR_PAYOUT = 15
 WINTER_COMMON_WEIGHT = 99.0
@@ -757,6 +757,10 @@ def build_snowstorm_embed(uid: str, display_name: str) -> discord.Embed:
         "## Score",
         f"# 🟢 {winter_pad3(sn)} | {winter_pad3(sa)} 🔴",
     ]
+    gap = abs(sn - sa)
+    if gap >= WINTER_CATCHUP_GAP:
+        behind = "Nice" if sn < sa else "Naughty"
+        lines.append(f"-# 📈 **{behind}** is 25+ behind — 2 pts per snowball")
     emb = discord.Embed(description="\n".join(lines), color=color)
     emb.set_footer(text=f"Winter snowstorm · {display_name}")
     return emb
@@ -2235,15 +2239,37 @@ def charm_is_hot() -> bool:
 YELLOW_SNOW_MAX_SHOTS = 10
 
 
-def yellow_snow_points(discord_id: str) -> int:
-    """Team points for one snowball. Ken's Snowball = 2 pts for the first 10 shots this hour."""
-    if not is_pond_perk("yellow_snow", discord_id):
-        return 1
-    used = int(pond_status_state.get("yellow_snow_shots") or 0)
-    if used >= YELLOW_SNOW_MAX_SHOTS:
-        return 1
-    pond_status_state["yellow_snow_shots"] = used + 1
-    return 2
+def winter_team_is_trailing(team: str) -> bool:
+    """True if this team is 25+ points behind the other."""
+    sn = int(winter_state.get("score_nice") or 0)
+    sa = int(winter_state.get("score_naughty") or 0)
+    if team == "nice":
+        return (sa - sn) >= WINTER_CATCHUP_GAP
+    if team == "naughty":
+        return (sn - sa) >= WINTER_CATCHUP_GAP
+    return False
+
+
+def snowball_points(discord_id: str, team: str) -> tuple[int, str]:
+    """Points for one snowball plus a short reason tag.
+
+    Trailing by 25+: 2 pts. Ken's on the trailing team: 3 pts (first 10 this hour).
+    Otherwise Ken's = 2 (first 10), else 1. Boost drops as soon as the gap is under 25.
+    """
+    trailing = winter_team_is_trailing(team)
+    ken = False
+    if is_pond_perk("yellow_snow", discord_id):
+        used = int(pond_status_state.get("yellow_snow_shots") or 0)
+        if used < YELLOW_SNOW_MAX_SHOTS:
+            ken = True
+            pond_status_state["yellow_snow_shots"] = used + 1
+    if trailing and ken:
+        return 3, "📈🟡"
+    if trailing:
+        return 2, "📈"
+    if ken:
+        return 2, "🟡"
+    return 1, ""
 
 
 def effective_drop_chance_percent(discord_id: str | None = None) -> float:
@@ -3791,8 +3817,8 @@ class AirDropSnowballView(discord.ui.View):
             except Exception:
                 pass
             return
-        # Team point — Ken's Snowball doubles the first 10 shots this hour
-        pts = yellow_snow_points(uid)
+        # Team point — trailing team gets 2; Ken's on the trailing team is 3
+        pts, tag = snowball_points(uid, team)
         if team == "nice":
             winter_state["score_nice"] = int(winter_state.get("score_nice") or 0) + pts
             winter_state["pot_nice"] = int(winter_state.get("pot_nice") or 0) + pts
@@ -4134,7 +4160,7 @@ class EggDropView(discord.ui.View):
                     interaction.guild, str(self.owner_id), team
                 )
 
-        pts = yellow_snow_points(thrower)
+        pts, tag = snowball_points(thrower, team)
         if team == "nice":
             winter_state["score_nice"] = int(winter_state.get("score_nice") or 0) + pts
             winter_state["pot_nice"] = int(winter_state.get("pot_nice") or 0) + pts
@@ -4148,9 +4174,8 @@ class EggDropView(discord.ui.View):
         sn = int(winter_state.get("score_nice") or 0)
         sa = int(winter_state.get("score_naughty") or 0)
         team_emoji = "🟢" if team == "nice" else "🔴"
-        yellow = " 🟡" if pts > 1 else ""
         await interaction.followup.send(
-            f"{team_emoji} **+{pts}**{yellow} for **{team.title()}**! "
+            f"{team_emoji} **+{pts}**{tag} for **{team.title()}**! "
             f"Score 🟢 {winter_pad3(sn)} | {winter_pad3(sa)} 🔴"
             f"\n-# Your snowballs: **{p['snowballs']}**"
             f"{gift_line}{join_line}",
