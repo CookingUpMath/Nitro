@@ -771,7 +771,7 @@ def build_snowstorm_embed(uid: str, display_name: str) -> discord.Embed:
 # Status format: "EMOJI DisplayName" for perks, plain mood text for Nobody
 # ---------------------------------------------------------------------------
 POND_STATUS_DURATION = 3600  # 1 hour
-POND_STATUS_ACTIVE_WINDOW = 48 * 3600
+POND_STATUS_ACTIVE_WINDOW = 24 * 3600
 POND_STATUS_MIN_MSGS = 10
 BLESSED_HOUR_CAP = 200
 # Charm only boosts drops while the holder has chatted recently
@@ -2067,7 +2067,7 @@ def pond_status_selection_weight(discord_id: str) -> float:
 
 
 def note_status_activity(discord_id: str) -> None:
-    """Rolling 48h qualifying message count for status eligibility."""
+    """Rolling 24h qualifying message count for status eligibility."""
     rec = get_user_record(discord_id)
     now = time.time()
     last = float(rec.get("last_qualifying_activity_at") or 0)
@@ -2080,7 +2080,7 @@ def note_status_activity(discord_id: str) -> None:
 
 
 def eligible_pond_status_holders() -> list[str]:
-    """Members active in last 48h with enough msgs, not in personal off-hours."""
+    """Members active in last 24h with enough msgs, not in personal off-hours."""
     now = time.time()
     out = []
     for uid, rec in duck_users.items():
@@ -2273,10 +2273,14 @@ def snowball_points(discord_id: str, team: str) -> tuple[int, str]:
 
 
 def effective_drop_chance_percent(discord_id: str | None = None) -> float:
-    """Base weather chance, modified by Charm / Magnetic."""
+    """Base weather chance, modified by Charm / Magnetic.
+
+    Magnetic doubles whatever the current rate is (weather, winter, error mode).
+    It does not keep its own static number.
+    """
     base = float(environment_state.get("drop_chance_percent") or ENVIRONMENT_MIN_CHANCE)
     if is_pond_perk("magnetic", discord_id):
-        return float(ENVIRONMENT_MAX_CHANCE)
+        return min(100.0, base * 2.0)
     # Charm: 2x for everyone only while the holder is actively chatting
     if charm_is_hot():
         return min(100.0, base * 2.0)
@@ -2284,9 +2288,10 @@ def effective_drop_chance_percent(discord_id: str | None = None) -> float:
 
 
 def effective_eggs_per_drop(discord_id: str | None = None) -> int:
+    """Magnetic doubles the current eggs-per-drop. No static cap of its own."""
     base = int(environment_state.get("egg_count") or 5)
     if is_pond_perk("magnetic", discord_id):
-        return 10  # max of the 5–10 daily range
+        return max(1, base * 2)
     return base
 
 
@@ -3006,6 +3011,36 @@ def build_air_drop_claim_embed(
     return embed
 
 
+def reserve_air_drop_slot(cur: dict, uid: str, is_ghost: bool) -> bool:
+    """Claim a winner slot synchronously, before any await.
+
+    Returns False if this user already claimed or the slots are full.
+    Prevents a fast second click (before the claim embed posts) from also winning.
+    """
+    winners = cur.setdefault("winners", [])
+    ghost_wins = cur.setdefault("ghost_wins", [])
+    if uid in winners or uid in ghost_wins:
+        return False
+    if is_ghost:
+        ghost_wins.append(uid)
+        return True
+    slots = max(1, int(cur.get("slots") or 1))
+    if len(winners) >= slots:
+        return False
+    winners.append(uid)
+    return True
+
+
+def release_air_drop_slot(cur: dict, uid: str) -> None:
+    """Undo a reservation when the claim doesn't go through (miss, abort)."""
+    winners = cur.get("winners") or []
+    ghost_wins = cur.get("ghost_wins") or []
+    if uid in winners:
+        winners.remove(uid)
+    if uid in ghost_wins:
+        ghost_wins.remove(uid)
+
+
 def build_air_drop_expired_embed(active: dict) -> discord.Embed:
     eggs = active.get("eggs", "?")
     slots = int(active.get("slots") or 1)
@@ -3359,14 +3394,15 @@ def resolve_hatch(
     bonus_egg = False
     error_egg_gained = False
 
-    # IMPORTANT: never append on duplicate — skip_bonus must not fall into an else-append
-    # Rotten eggs never grant bonus eggs (fresh / error-egg hatches only)
+    # Duplicate bonus is a fresh-egg thing only.
+    # - rotten: never
+    # - frozen: never (uses its own dupe-convert, handled above)
+    # - nest-won fresh (skip_bonus): never
+    # - fresh / error: 15%
+    # Hatching frozen does not change this. The next fresh hatch still rolls.
+    allow_bonus = (egg_kind in ("fresh", "error")) and not skip_bonus and not rotten
     if is_duplicate:
-        if (
-            not skip_bonus
-            and not rotten
-            and random.random() < DUPLICATE_BONUS_CHANCE
-        ):
+        if allow_bonus and random.random() < DUPLICATE_BONUS_CHANCE:
             add_eggs(discord_id, 1, kind="fresh")
             bonus_egg = True
     else:
@@ -3802,9 +3838,16 @@ class AirDropSnowballView(discord.ui.View):
                 "All snowball slots are taken!", ephemeral=True
             )
 
+        # Reserve the slot BEFORE any await so a fast second click cannot also win
+        if not reserve_air_drop_slot(cur, uid, is_ghost):
+            return await interaction.response.send_message(
+                "All snowball slots are taken!", ephemeral=True
+            )
+
         await interaction.response.defer(ephemeral=True)
-        # 10% miss — throw happens, nothing is awarded
+        # 10% miss — throw happens, nothing is awarded. Release the slot.
         if random.random() < WINTER_SNOWBALL_MISS_CHANCE:
+            release_air_drop_slot(cur, uid)
             p = winter_player(uid)
             if p is not None:
                 p["snowballs"] = int(p.get("snowballs") or 0) + 1
@@ -3817,7 +3860,19 @@ class AirDropSnowballView(discord.ui.View):
             except Exception:
                 pass
             return
-        # Team point — trailing team gets 2; Ken's on the trailing team is 3
+
+        # Only award team points if the egg claim actually lands
+        claimed = await self.cog._complete_air_drop(self.guild_id, interaction.channel, interaction.user, cur)
+        if not claimed:
+            release_air_drop_slot(cur, uid)
+            try:
+                await interaction.followup.send(
+                    "This snowball drop is over.", ephemeral=True
+                )
+            except Exception:
+                pass
+            return
+
         pts, tag = snowball_points(uid, team)
         if team == "nice":
             winter_state["score_nice"] = int(winter_state.get("score_nice") or 0) + pts
@@ -3828,16 +3883,13 @@ class AirDropSnowballView(discord.ui.View):
         p = winter_player(uid)
         if p is not None:
             p["snowballs"] = int(p.get("snowballs") or 0) + 1
-
-        channel = interaction.channel
-        await self.cog._complete_air_drop(self.guild_id, channel, interaction.user, cur)
+        schedule_debounced_save()
         sn = int(winter_state.get("score_nice") or 0)
         sa = int(winter_state.get("score_naughty") or 0)
         team_emoji = "🟢" if team == "nice" else "🔴"
-        yellow = " 🟡" if pts > 1 else ""
         try:
             await interaction.followup.send(
-                f"{team_emoji} **+{pts}**{yellow} for **{team.title()}**! "
+                f"{team_emoji} **+{pts}**{tag} for **{team.title()}**! "
                 f"Score 🟢 {winter_pad3(sn)} | {winter_pad3(sa)} 🔴",
                 ephemeral=True,
             )
@@ -5661,7 +5713,7 @@ def build_perks_embed(discord_id: str) -> discord.Embed:
     lines = [
         "**Every hour** the bot may pick **one** active member for a perk/curse, or nobody. "
         "Status will display `EMOJI DisplayName` for perks, or a mood when nobody is chosen. "
-        f"**{POND_STATUS_MIN_MSGS}** messages in the last **48 hours** to qualify.",
+        f"**{POND_STATUS_MIN_MSGS}** messages in the last **24 hours** to qualify.",
         elig_line,
     ]
     # Only show while the member is inside their quiet window (not merely configured)
@@ -5700,7 +5752,7 @@ def build_perks_embed(discord_id: str) -> discord.Embed:
         "**`👻` Phantom**",
         "-# Claim air drops as a ghost until they expire (doesn't take a slot)",
         "**`🧲` Magnetic**",
-        "-# Max drop rate + max eggs for you",
+        "-# 2× the current drop rate and egg amount (follows whatever is live)",
         "**`💔` Fragile**",
         "-# Half eggs earned",
         "**`💪` Hauler**",
@@ -8490,7 +8542,9 @@ class DuckCog(commands.Cog):
     ):
         """Award eggs for one winner slot. Clears the drop only when all slots are filled.
 
-        Phantom (ghost) can still claim from a completed drop until AIR_DROP_EXPIRY_SECONDS.
+        Returns True only if this user was newly awarded. Phantom can still claim
+        from a completed drop until AIR_DROP_EXPIRY_SECONDS. The slot is reserved
+        synchronously before any await so a fast second click cannot also win.
         """
         state = get_air_drop_state(guild_id)
         slot_key = None
@@ -8514,31 +8568,33 @@ class DuckCog(commands.Cog):
                     cur = snap
                     slot_key = "recent"
         if not cur:
-            return  # finished / expired / not found
+            return False  # finished / expired / not found
+
+        # Already paid — never award twice
+        paid = cur.setdefault("paid", [])
+        if uid in paid:
+            return False
 
         winners = cur.setdefault("winners", [])
         ghost_wins = cur.setdefault("ghost_wins", [])
-        if uid in winners or uid in ghost_wins:
-            return  # already claimed on this drop
+        already = uid in winners or uid in ghost_wins
+        if not already and not reserve_air_drop_slot(cur, uid, is_ghost):
+            return False
 
         slots = max(1, int(cur.get("slots") or 1))
-
-        if not is_ghost and len(winners) >= slots:
-            return
-
         eggs = int(cur["eggs"])
         # Hauler: 2× air-drop payout for the selected member
         if is_pond_perk("hauler", uid):
             eggs = eggs * 2
+
+        paid.append(uid)
+        add_eggs(uid, eggs, kind="fresh")
+        yb_add_earned(uid, eggs)
+        rec = get_user_record(uid)
+
         if is_ghost:
-            # Ghost: earns eggs but does not consume a winner slot
-            ghost_wins.append(uid)
-            # Keep snapshot in sync if this was a completed drop
             if slot_key == "recent" and mid:
                 recent_air_drops[mid] = cur
-            add_eggs(uid, eggs, kind="fresh")
-            yb_add_earned(uid, eggs)
-            rec = get_user_record(uid)
             await save_duck_state()
             try:
                 await channel.send(
@@ -8551,21 +8607,10 @@ class DuckCog(commands.Cog):
                 )
             except Exception as e:
                 print(f"[air_drop] ghost claim announce failed: {e}")
-            return
+            return True
 
-        # Claim slot before any await so concurrent finishers can't over-fill
-        winners.append(uid)
         filled = len(winners)
-        if filled > slots:
-            winners.pop()
-            return
-
-        add_eggs(uid, eggs, kind="fresh")
-        yb_add_earned(uid, eggs)
-        rec = get_user_record(uid)
-
-        if filled >= slots:
-            # Keep a snapshot so ⏪ still works until AIR_DROP_EXPIRY_SECONDS
+        if filled >= slots and slot_key in ("active", "secondary"):
             try:
                 mid = int(cur.get("message_id") or 0)
                 if mid:
@@ -8575,12 +8620,10 @@ class DuckCog(commands.Cog):
             except Exception:
                 pass
             state[slot_key] = None
-            # Only schedule the next natural drop when the *primary* finishes
             if slot_key == "active" and not state.get("secondary"):
                 state["last_drop_ended_at"] = time.time()
                 schedule_next_air_drop(guild_id)
             elif slot_key == "active" and state.get("secondary"):
-                # Promote secondary to primary so lifecycle stays simple
                 state["active"] = state["secondary"]
                 state["secondary"] = None
             elif slot_key == "secondary" and not state.get("active"):
@@ -8600,6 +8643,7 @@ class DuckCog(commands.Cog):
             )
         except Exception as e:
             print(f"[air_drop] claim announce failed: {e}")
+        return True
 
     def _iter_air_drop_actives(self, guild_id: str):
         state = get_air_drop_state(guild_id)
@@ -8693,6 +8737,10 @@ class DuckCog(commands.Cog):
                 await save_duck_state()
                 continue
 
+            # Reserve before the await so a second person hitting the target
+            # in the same moment cannot also win.
+            if not reserve_air_drop_slot(active, uid, phantom):
+                continue
             await self._complete_air_drop(guild_id, message.channel, message.author, active)
 
     async def _process_status_perk_reaction(self, payload: discord.RawReactionActionEvent):
@@ -10136,11 +10184,13 @@ class DuckCog(commands.Cog):
             if spent is None:
                 break
             skip_yb = spent == "fresh_nest"
+            # Nest-won eggs never get the duplicate bonus. Fresh otherwise always can,
+            # even if the previous hatch was frozen. Rotten never can.
             result = resolve_hatch(
                 discord_id,
                 egg_kind=egg_kind,
                 skip_yearbook=skip_yb,
-                skip_bonus=skip_yb,  # nest-won eggs: no duplicate bonus
+                skip_bonus=skip_yb,
             )
             if result is None:
                 add_eggs(discord_id, 1, kind=egg_kind)
